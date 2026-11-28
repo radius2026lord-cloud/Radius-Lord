@@ -6,6 +6,8 @@ import {writeAuditLog} from '../services/audit.service';
 export async function getInfrastructureHealth(req:AuthenticatedRequest,res:Response){
  res.setHeader('Cache-Control','no-store');
  try{
+  const mode=req.query.mode==='direct'?'direct':'ovpn';
+  if(req.query.mode!==undefined)return res.json({report:await readInfrastructureReport(mode)});
   const [databases]:any=await db.query('SELECT id,name FROM database_servers WHERE archived_at IS NULL ORDER BY id');
   const [radius]:any=await db.query("SELECT id,setting_value FROM platform_settings WHERE setting_group='free_radius' ORDER BY id");
   const [gateways]:any=await db.query('SELECT id,settings_json FROM ovpn_gateways ORDER BY id');
@@ -33,6 +35,6 @@ export async function saveInfrastructureSelection(req:AuthenticatedRequest,res:R
 }
 export async function runInfrastructureHealth(req:AuthenticatedRequest,res:Response){
  res.setHeader('Cache-Control','no-store');
- try{const report=await checkInfrastructure();await writeAuditLog(req,{actionCode:'UPDATE',entityTypeCode:'PLATFORM_SETTINGS',description:'فحص صحة البنية التحتية للكلاود المشتركة',metadata:{ready:report.ready,checks:report.checks.map(c=>({key:c.key,status:c.status}))}});res.json({report:await readInfrastructureReport()});}
+ try{const mode=req.query.mode==='direct'?'direct':'ovpn';const report=await checkInfrastructure(undefined,mode);await writeAuditLog(req,{actionCode:'UPDATE',entityTypeCode:'PLATFORM_SETTINGS',description:'فحص صحة البنية التحتية للكلاود المشتركة',metadata:{ready:report.ready,checks:report.checks.map(c=>({key:c.key,status:c.status}))}});res.json({report:await readInfrastructureReport(mode)});}
  catch{res.status(409).json({message:'تعذر تنفيذ الفحص؛ احفظ اختيار المخدمات أو انتظر انتهاء الفحص الجاري.'});}
 }

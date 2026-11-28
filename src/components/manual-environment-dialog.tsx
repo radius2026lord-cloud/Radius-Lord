@@ -110,8 +110,36 @@ export default function ManualEnvironmentDialog({onClose,onCreated}:{onClose:()=
   setError('');
   setReview(true);
  }
+ const [health,setHealth]=useState<{ready:boolean;stale:boolean;nextCheckAt?:string;checks?:{status:string;message:string}[]}|null>(null);
+ const [healthBusy,setHealthBusy]=useState(true);
+ const [healthError,setHealthError]=useState('');
+ const [healthRevision,setHealthRevision]=useState(0);
+ const [runHealth,setRunHealth]=useState(false);
+ const infrastructureReady=health?.ready===true&&Date.parse(health.nextCheckAt??'')>Date.now();
+ useEffect(()=>{
+  const controller=new AbortController();
+  const endpoint='/api/admin/platform-settings/infrastructure-health';
+  const url=endpoint+(runHealth?'/check':'')+'?mode='+connectionMode;
+  let timer:ReturnType<typeof setTimeout>|undefined;
+  setHealthBusy(true);setHealth(null);setHealthError('');
+  fetch(url,{method:runHealth?'POST':'GET',credentials:'include',cache:'no-store',signal:controller.signal})
+   .then(async response=>{
+    const data=await response.json();
+    if(!response.ok)throw Error(data.message||'تعذر التحقق من الجاهزية.');
+    if(controller.signal.aborted)return;
+    setHealth(data.report);
+    if(data.report?.ready){
+     const remaining=Date.parse(data.report.nextCheckAt)-Date.now();
+     if(remaining>0)timer=setTimeout(()=>setHealth(current=>current?{...current,ready:false,stale:true}:null),remaining);
+    }
+   })
+   .catch(error=>{if(!controller.signal.aborted)setHealthError(error.message);})
+   .finally(()=>{if(!controller.signal.aborted)setHealthBusy(false);});
+  return ()=>{controller.abort();clearTimeout(timer);};
+ },[connectionMode,healthRevision,runHealth]);
+
  async function submit(){
-  if(busy||!accountValid||!planValid||!linkValid)return;
+  if(busy||!infrastructureReady||!accountValid||!planValid||!linkValid)return;
   if(!requestId.current)requestId.current=Array.from(crypto.getRandomValues(new Uint8Array(16)),byte=>byte.toString(16).padStart(2,'0')).join('');
   setBusy(true);setError('');
   try{
@@ -120,6 +148,7 @@ export default function ManualEnvironmentDialog({onClose,onCreated}:{onClose:()=
     duration:Number(form.duration),maxPppoe:Number(form.maxPppoe),maxNas:Number(form.maxNas),
    })});
    const data=await response.json();if(!response.ok){
+    if(data.code==='INFRASTRUCTURE_NOT_READY'){setHealth(null);setHealthError(data.message);}
     if(data.code==='NETWORK_NAME_TAKEN'){setAvailability({name,status:'taken'});setReview(false);}
     throw Error(data.message||'تعذر تسجيل طلب التجهيز.');
    }
@@ -129,9 +158,18 @@ export default function ManualEnvironmentDialog({onClose,onCreated}:{onClose:()=
  }
  return <ProjectDialog title={review?"مراجعة بيانات التوليد":"توليد بيئة جديدة"} description="اعتماد إداري لبيئة على الاستضافة المشتركة. يبدأ الاشتراك بعد اكتمال التجهيز." onClose={onClose} busy={busy} hostingerStyle footer={<>
   <ProjectButton variant="secondary" disabled={busy} onClick={()=>{if(review){setReview(false);setError('');}else onClose();}}>{review?"تعديل البيانات":"إلغاء"}</ProjectButton>
-  <ProjectButton disabled={busy} onClick={()=>review?void submit():openReview()}><Server/>{busy?'جارٍ فحص الجاهزية وتسجيل الطلب…':review?'تأكيد وتوليد البيئة':'مراجعة البيانات'}</ProjectButton>
+  <ProjectButton disabled={busy||(review&&!infrastructureReady)} onClick={()=>review?void submit():openReview()}><Server/>{busy?'جارٍ فحص الجاهزية وتسجيل الطلب…':review?'تأكيد وتوليد البيئة':'مراجعة البيانات'}</ProjectButton>
  </>}>
   <div className="space-y-4">
+  <ProjectInfoCard>
+   <p className="text-sm font-medium" role="status">
+    {healthBusy?'جارٍ التحقق من جاهزية البنية التحتية…':infrastructureReady?'البنية التحتية جاهزة للتوليد':healthError||(!health?.stale&&health?.checks?.find(check=>check.status==='failed')?.message)||'يلزم فحص جاهزية البنية التحتية قبل التوليد.'}
+   </p>
+   {!healthBusy&&!infrastructureReady&&<div className="mt-2 flex flex-wrap items-center gap-3">
+    <ProjectButton disabled={busy} variant="secondary" onClick={()=>{setRunHealth(true);setHealthRevision(value=>value+1);}}>فحص الجاهزية</ProjectButton>
+    <a href="/Dashboard/infrastructure-health" target="_blank" rel="noreferrer" className="text-sm underline">إعداد البنية التحتية</a>
+   </div>}
+  </ProjectInfoCard>
   {review?<div className="space-y-4">
    <ProjectInfoCard>
     <h2 className="flex items-center gap-2 text-sm font-semibold"><ProjectCardIcon icon={Network}/>هوية الشبكة والعميل</h2>
@@ -196,7 +234,7 @@ export default function ManualEnvironmentDialog({onClose,onCreated}:{onClose:()=
    <ProjectInfoCard>
     <h2 className="flex items-center gap-2 text-sm font-semibold"><ProjectCardIcon icon={Network}/>ربط أجهزة الشبكة</h2>
     <div className="mt-4 space-y-4" data-nas-fields>
-     <ProjectDropdown fieldStyle value={connectionMode} disabled={busy} onChange={setConnectionMode} icon={Network} options={[{value:'ovpn',label:'عبر OVPN · تجهيز تلقائي'},{value:'direct',label:'مباشر · IP محلي أو موجّه دون OVPN'}]}/>
+     <ProjectDropdown fieldStyle value={connectionMode} disabled={busy} onChange={value=>{if(value===connectionMode)return;setHealth(null);setHealthBusy(true);setRunHealth(false);setConnectionMode(value);}} icon={Network} options={[{value:'ovpn',label:'عبر OVPN · تجهيز تلقائي'},{value:'direct',label:'مباشر · IP محلي أو موجّه دون OVPN'}]}/>
      <p className="text-xs leading-6 text-slate-600 dark:text-slate-300">طريقة الربط مستقلة عن نوع الخطة وموقع استضافة البوابة. تجهز البيئة أولًا ويبقى اتصال الجهاز بانتظار تطبيق السكربت.</p>
      {connectionMode==='direct'&&<><NasDirectFields value={directNas} disabled={busy} onChange={(key,value)=>setDirectNas(current=>({...current,[key]:value}))}/><label className="block space-y-2 text-xs font-semibold"><span>منفذ API</span><ProjectInput required type="number" dir="ltr" min={1} max={65535} disabled={busy} value={apiPort} onChange={e=>setApiPort(e.target.value)}/></label></>}
     </div>

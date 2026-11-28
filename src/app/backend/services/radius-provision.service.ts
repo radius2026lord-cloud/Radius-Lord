@@ -1,3 +1,4 @@
+import {assertRadiusSshHost} from './nas-radius-address.service';
 import {isManagedTenantDatabaseName} from './nas-resource-identity.service';
 import {isIP} from 'net';
 import {randomBytes} from 'crypto';
@@ -17,8 +18,7 @@ const quote=(value:string)=>'"'+value.replace(/\\/g,'\\\\').replace(/\"/g,'\\"')
 export async function applyRadiusDatabase(options:{sshServerId:number;radiusHost:string;databaseHost:string;databasePort:number;databaseName:string;username:string;password:string;authPort:number;accountingPort:number;name:string;secret:string;clients?:Array<{name:string;address:string;secret:string}>}){
  if(!/^rl_(?:test_[0-9]+|env_[0-9]+)$/.test(options.name))error('RADIUS_RESOURCE_NAME');
  const [ssh]:any=await db.query('SELECT host FROM server_ssh_connections WHERE database_server_id=?',[options.sshServerId]);
- const [radiusAddresses,sshAddresses]=await Promise.all([lookup(options.radiusHost,{all:true}),lookup(ssh[0]?.host??'',{all:true})]);
- if(!radiusAddresses.some(a=>sshAddresses.some(b=>a.address===b.address)))error('RADIUS_SSH_HOST_MISMATCH');
+ await assertRadiusSshHost(options.radiusHost,ssh[0]?.host);
  const source=await readSshSource(options.sshServerId);
  const name=options.name;
  const expirationModule=name.startsWith('rl_env_')?`expiration ${name}_expiration {\n}\n`:'';

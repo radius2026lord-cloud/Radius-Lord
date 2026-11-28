@@ -1,8 +1,7 @@
-import {verifyRadiusNasAddress,radiusNasAddressMessages} from './nas-radius-address.service';
+import {assertRadiusSshHost,verifyRadiusNasAddress,radiusNasAddressMessages} from './nas-radius-address.service';
 import type {NasLinkMode} from './environment-nas-link.service';
 import {createHash,randomBytes} from 'crypto';
 import mysql from 'mysql2/promise';
-import {lookup} from 'dns/promises';
 import {db} from '../config/db';
 import {readHostingPreflight} from './hosting-preflight.service';
 import {decryptProvisioningSecret} from './provisioning-secrets.service';
@@ -11,7 +10,7 @@ import {RouterApi} from './routeros-api.service';
 import {inspectRouter,preflightInventory,validateProvision} from './ovpn-provision.service';
 import {inspectInstalledRadius} from './ssh-terminal.service';
 export type InfrastructureSelection={databaseServerId:number;radiusServerId:number;gatewayId:number;radiusSshServerId:number};
-export class InfrastructureNotReady extends Error {code='INFRASTRUCTURE_NOT_READY';constructor(){super('افحص صحة البنية التحتية وأكمل جميع الشروط قبل توليد البيئة.');}}
+export class InfrastructureNotReady extends Error {code='INFRASTRUCTURE_NOT_READY';constructor(message?:string){super(message??'افحص صحة البنية التحتية وأكمل جميع الشروط قبل توليد البيئة.');}}
 const group='infrastructure_health';
 export async function readInfrastructureSelection():Promise<InfrastructureSelection|null>{
  const [rows]:any=await db.query('SELECT setting_value FROM platform_settings WHERE setting_group=? AND setting_key=?',[group,'selection']);
@@ -87,7 +86,7 @@ async function executeInfrastructureChecks(environmentId?:number,mode:NasLinkMod
   return 'نجحت استجابة الواجهة والخلفية على عنوان الاستضافة المحفوظ.';
  });
  await check('database','MySQL والصلاحيات والسعة',async()=>{await checkDatabase(s.database,environmentId);return 'نجح إنشاء قاعدة وحساب مؤقتين والقراءة والكتابة والتنظيف وفحص السعة.';});
- await check('radius_service','خدمة FreeRADIUS وإعداداتها',async()=>{if(!s.ssh)throw new Error('اختر اتصال SSH المحفوظ لمخدم FreeRADIUS.');const [sshAddresses,radiusAddresses]=await Promise.all([lookup(s.ssh.host,{all:true}),lookup(s.radius?.host??'',{all:true})]);if(!sshAddresses.some(a=>radiusAddresses.some(b=>a.address===b.address)))throw new Error('اتصال SSH المختار لا يشير إلى عنوان مخدم FreeRADIUS المحدد.');await inspectInstalledRadius(s.selection.radiusSshServerId);if(s.radius?.nasAddress){try{await verifyRadiusNasAddress({...s.radius,sshServerId:s.selection.radiusSshServerId});}catch(error){throw new Error(radiusNasAddressMessages[(error as Error).message]||'تعذر التحقق من عنوان وصول NAS إلى RADIUS.');}}return s.radius?.nasAddress?'الخدمة تعمل، ونجح فحص إعداداتها وعنوان وصول NAS على الخادم عبر SSH.':'الخدمة مثبتة وقيد التشغيل، ونجح فحص إعداداتها عبر SSH.';});
+ await check('radius_service','خدمة FreeRADIUS وإعداداتها',async()=>{if(!s.ssh||Number(s.radius?.sshServerId)!==Number(s.selection.radiusSshServerId))throw new Error('احفظ اتصال SSH في إعداد مخدم FreeRADIUS واختر الاتصال نفسه في صحة البنية التحتية.');try{await assertRadiusSshHost(s.radius.host,s.ssh.host);}catch(error){if((error as Error).message==='RADIUS_SSH_HOST_MISMATCH')throw new Error('عنوان FreeRADIUS لا يطابق عنوان اتصال SSH المحفوظ. راجع العنوانين في إعداد المخدم.');throw error;}await inspectInstalledRadius(s.selection.radiusSshServerId);if(s.radius?.nasAddress){try{await verifyRadiusNasAddress({...s.radius,sshServerId:s.selection.radiusSshServerId});}catch(error){throw new Error(radiusNasAddressMessages[(error as Error).message]||'تعذر التحقق من عنوان وصول NAS إلى RADIUS.');}}return s.radius?.nasAddress?'الخدمة تعمل، ونجح فحص إعداداتها وعنوان وصول NAS على الخادم عبر SSH.':'الخدمة مثبتة وقيد التشغيل، ونجح فحص إعداداتها عبر SSH.';});
  await check('radius','مصادقة ومحاسبة FreeRADIUS',async()=>{
   if(!s.radius?.testUsername||!s.radius?.testPasswordEncrypted||!s.radius?.probeDatabasePasswordEncrypted)throw new Error('حدد حسابًا وقاعدة اختبار مستقلة لـ FreeRADIUS أولًا، من إعداد مخدم RADIUS.');
   const health=await checkRadiusHealth(s.radius);
@@ -111,7 +110,7 @@ async function executeInfrastructureChecks(environmentId?:number,mode:NasLinkMod
  await db.query("INSERT INTO platform_settings (setting_group,setting_key,setting_value,value_type,is_public) VALUES (?,? ,?,'json',0) ON DUPLICATE KEY UPDATE setting_value=VALUES(setting_value)",[group,mode==='direct'?'last_report_direct':'last_report',JSON.stringify(report)]);
  return report;
 }
-export async function requireInfrastructureReady(environmentId?:number,mode:NasLinkMode='ovpn'){const report=await checkInfrastructure(environmentId,mode);if(!report.ready)throw new InfrastructureNotReady();return report;}
+export async function requireInfrastructureReady(environmentId?:number,mode:NasLinkMode='ovpn'){const report=await checkInfrastructure(environmentId,mode);if(!report.ready)throw new InfrastructureNotReady(report.checks.find(check=>check.status==='failed')?.message);return report;}
 
 export async function checkInfrastructure(environmentId?:number,mode:NasLinkMode='ovpn'){
  const lock=await db.pool.getConnection();let acquired=false;

@@ -9,6 +9,11 @@ export function radiusNasAddress(value:unknown){
  if(typeof value!=='string'||!usable(value.trim()))throw new Error('NAS_RADIUS_ADDRESS_INVALID');
  return value.trim();
 }
+export async function assertRadiusSshHost(radiusHost:string,sshHost:string){
+ if(!radiusHost||!sshHost)throw new Error('RADIUS_SSH_REQUIRED');
+ const [radius,ssh]=await Promise.all([lookup(radiusHost,{all:true}),lookup(sshHost,{all:true})]);
+ if(!radius.some(address=>ssh.some(saved=>saved.address===address.address)))throw new Error('RADIUS_SSH_HOST_MISMATCH');
+}
 // Use the saved SSH identity only; never accept credentials or arbitrary commands.
 export async function radiusNasSshServer(host:string,configuredId?:number){
  const [rows]:any=configuredId?await db.query('SELECT database_server_id,host FROM server_ssh_connections WHERE database_server_id=?',[configuredId]):await db.query('SELECT c.database_server_id,c.host FROM server_ssh_connections c JOIN database_servers s ON s.id=c.database_server_id WHERE c.host=? AND s.archived_at IS NULL',[host]);
