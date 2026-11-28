@@ -35,3 +35,22 @@ export function buildNasDiagnostics(row:any,config:any,snapshot:any,direct:boole
  const readings=signal(!enabled?'disabled':sample?.receivedAt?'ok':'unknown',!enabled?'nas_disabled':sample?.receivedAt?'reading_available':'reading_missing',sample?.receivedAt,sample?.receivedAt,360000);
  return {generatedAt:new Date(now).toISOString(),scope,link:linkSignal,api:apiSignal,radius:radiusSignal,readings};
 }
+
+export async function readNasAccounting(app:any){
+ const [rows]=await app.query({sql:`SELECT l.id,DATE_FORMAT(MAX(COALESCE(a.acctstoptime,a.acctupdatetime,a.acctstarttime)), '%Y-%m-%dT%H:%i:%s.000Z') accountedAt
+  FROM lord_nas l JOIN nas n ON n.id=l.radius_nas_id JOIN radacct a ON a.nasipaddress=n.nasname
+  WHERE l.archived_at IS NULL AND n.nasname NOT LIKE '127.%'
+   AND NOT EXISTS(SELECT 1 FROM nas duplicate WHERE duplicate.id<>n.id AND duplicate.nasname=n.nasname)
+  GROUP BY l.id`,timeout:4000});
+ return new Map<number,string>(rows.filter((row:any)=>row.accountedAt).map((row:any)=>[Number(row.id),row.accountedAt]));
+}
+
+export function nasVerification(diagnostics:NasDiagnostics,configured:boolean,enabled:boolean,direct:boolean,config:any,accountedAt:string|null){
+ const link=direct?diagnostics.api:diagnostics.link;
+ const authenticatedAt=iso(config.radiusLastAcceptAt);
+ const state=!enabled?'disabled':!configured?'incomplete':link.state==='ok'?
+  authenticatedAt&&accountedAt?'verified':'radius_pending':
+  link.state==='failed'&&link.lastSuccessAt?'disconnected':
+  link.state==='stale'?'unknown':link.lastSuccessAt?'unknown':'script_pending';
+ return {state,authenticatedAt,accountedAt,lastConnectedAt:link.lastSuccessAt};
+}

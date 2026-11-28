@@ -3,13 +3,15 @@ import {db} from '../config/db';
 import {withNetwork} from './network-runtime.service';
 import {readMasterNetworkTunnels,describeMasterNetworkTunnels} from './master-network-tunnels.service';
 
+import {readNasAccounting} from './nas-diagnostics.service';
+
 const group='master_network_health',requestGroup='master_network_health_requests';
 const intervalMs=5*60000,staleMs=7*60000;
 const parse=(value:any)=>{try{return typeof value==='string'?JSON.parse(value):value;}catch{return null;}};
 const fresh=(value:unknown,ttl:number,now=Date.now())=>typeof value==='string'&&Number.isFinite(Date.parse(value))&&now-Date.parse(value)>=-5000&&now-Date.parse(value)<=ttl;
 type SignalState='ok'|'failed'|'unknown'|'stale'|'pending'|'not_applicable';
 type ApiDevice={id:number;name:string;state:SignalState;checkedAt:string|null;lastSuccessAt:string|null;code:string|null};
-type Snapshot={tenantId:number;environmentId:number;checkedAt:string;lastSuccessAt:string|null;handledRequestAt:string|null;connectionMode:'ovpn'|'direct'|'unknown';timezone:string;nasInventory:Array<{id:number;name:string;enabled:boolean}>;database:{state:SignalState;code:string|null;latencyMs:number|null};apiDevices:ApiDevice[];apiReadOk:boolean};
+type Snapshot={tenantId:number;environmentId:number;checkedAt:string;lastSuccessAt:string|null;handledRequestAt:string|null;connectionMode:'ovpn'|'direct'|'unknown';timezone:string;nasInventory:Array<{id:number;name:string;enabled:boolean;configured?:boolean;authenticatedAt?:string|null;accountedAt?:string|null}>;database:{state:SignalState;code:string|null;latencyMs:number|null};apiDevices:ApiDevice[];apiReadOk:boolean};
 function safeCode(error:unknown){const code=(error as {code?:string})?.code||(error as Error)?.message;return /^[A-Z0-9_]{1,80}$/.test(code||'')?code!:'HEALTH_CHECK_UNAVAILABLE';}
 const reasons:Record<string,string>={ECONNREFUSED:'رفض الاتصال بقاعدة البيانات',ETIMEDOUT:'انتهت مهلة الاتصال بقاعدة البيانات',PROTOCOL_SEQUENCE_TIMEOUT:'انتهت مهلة استعلام قاعدة البيانات',ER_ACCESS_DENIED_ERROR:'تعذّر التحقق من بيانات اتصال قاعدة البيانات',ER_BAD_DB_ERROR:'قاعدة البيانات غير متاحة',NETWORK_DATABASE_SCOPE:'اسم قاعدة البيانات لا يطابق الشبكة',NETWORK_CONNECTIONS_BUSY:'الفحص مؤجل لانشغال اتصالات قاعدة البيانات',NETWORK_NOT_AVAILABLE:'إعداد اتصال قاعدة البيانات غير متاح',NAS_SNAPSHOT_SCOPE:'بيانات الربط لا تطابق هوية الشبكة'};
 
@@ -39,7 +41,9 @@ async function observe(environment:any,previous:Snapshot|null,requestedAt:string
     const [zones]:any=await app.query({sql:'SELECT timezone FROM network_settings WHERE id=1',timeout:3000});
     const zone=String(zones[0]?.timezone||'Asia/Damascus');try{new Intl.DateTimeFormat('en',{timeZone:zone});result.timezone=zone;}catch{}
     const table=result.connectionMode==='direct'?'nas_direct_connections':'nas_ovpn_connections';
-    const [nas]:any=await app.query({sql:`SELECT l.id,l.name,ms.is_enabled apiEnabled,
+    const [nas]:any=await app.query({sql:`SELECT l.id,l.name,l.is_enabled enabled,ms.is_enabled apiEnabled,
+     JSON_UNQUOTE(JSON_EXTRACT(c.configuration_snapshot,'$.radiusConfigured')) radiusConfigured,
+     JSON_UNQUOTE(JSON_EXTRACT(c.configuration_snapshot,'$.radiusLastAcceptAt')) authenticatedAt,
      JSON_EXTRACT(c.configuration_snapshot,'$.tenantId') tenantId,JSON_EXTRACT(c.configuration_snapshot,'$.environmentId') environmentId,
      JSON_UNQUOTE(JSON_EXTRACT(c.configuration_snapshot,'$.apiLastCheck.receivedAt')) checkedAt,
      JSON_UNQUOTE(JSON_EXTRACT(c.configuration_snapshot,'$.apiLastCheck.ok')) ok,
@@ -47,9 +51,13 @@ async function observe(environment:any,previous:Snapshot|null,requestedAt:string
      JSON_UNQUOTE(JSON_EXTRACT(c.configuration_snapshot,'$.apiLastSuccessAt')) lastSuccessAt
      FROM lord_nas l LEFT JOIN ${table} c ON c.nas_id=l.id
      LEFT JOIN nas_management_services ms ON ms.id=(SELECT MIN(m.id) FROM nas_management_services m WHERE m.lord_nas_id=l.id AND m.service_type='api')
-     WHERE l.archived_at IS NULL AND l.is_enabled=1 ORDER BY l.id`,timeout:3000});
-    result.nasInventory=nas.map((n:any)=>({id:Number(n.id),name:String(n.name),enabled:true}));
-    result.apiDevices=nas.filter((n:any)=>Number(n.apiEnabled)===1).map((n:any):ApiDevice=>{
+     WHERE l.archived_at IS NULL ORDER BY l.id`,timeout:3000});
+    const accounting=await readNasAccounting(app).catch(()=>new Map<number,string>());
+    result.nasInventory=nas.map((n:any)=>{
+     const valid=Number(n.tenantId)===result.tenantId&&Number(n.environmentId)===result.environmentId;
+     return {id:Number(n.id),name:String(n.name),enabled:Number(n.enabled)===1,configured:valid&&n.radiusConfigured==='true',authenticatedAt:valid?n.authenticatedAt??null:null,accountedAt:valid?accounting.get(Number(n.id))??null:null};
+    });
+    result.apiDevices=nas.filter((n:any)=>Number(n.enabled)===1&&Number(n.apiEnabled)===1).map((n:any):ApiDevice=>{
      const valid=Number(n.tenantId)===result.tenantId&&Number(n.environmentId)===result.environmentId;
      const state:SignalState=!valid?'unknown':!n.checkedAt?'pending':!fresh(n.checkedAt,6*60000)?'stale':n.ok==='true'?'ok':n.ok==='false'?'failed':'unknown';
      return {id:Number(n.id),name:String(n.name),state,checkedAt:valid?n.checkedAt??null:null,lastSuccessAt:valid?n.lastSuccessAt||(n.ok==='true'?n.checkedAt:null):null,code:valid?(n.code&&/^[A-Z0-9_]{1,80}$/.test(n.code)?n.code:null):'NAS_SNAPSHOT_SCOPE'};
@@ -83,13 +91,15 @@ export async function listMasterNetworkHealth(){
   const apiState:SignalState=!snapshot?'pending':expired?'stale':!usable?'unknown':!total?'pending':devices.some(d=>d.state==='failed')?'failed':devices.some(d=>d.state==='stale')?'stale':devices.every(d=>d.state==='ok')?'ok':devices.some(d=>d.state==='unknown')?'unknown':'pending';
   const checked=devices.map(d=>d.checkedAt).filter((v):v is string=>Boolean(v)).sort();
   const api={state:apiState,total,connected,checkedAt:checked.length===total&&total?checked[0]:null,devices};
-  const ovpn=describeMasterNetworkTunnels(inventory,Number(row.environmentId),snapshot?.nasInventory,true);
+  const ovpn=describeMasterNetworkTunnels(inventory,Number(row.environmentId),snapshot?.nasInventory.filter(n=>n.enabled),true);
   const mode=snapshot?.connectionMode??'unknown',local=mode==='direct';
   const tunnelState:SignalState=local?'not_applicable':mode==='unknown'?'pending':ovpn.state==='connected'?'ok':ovpn.state==='disconnected'||ovpn.state==='partial'?'failed':ovpn.state==='stale'?'stale':ovpn.state==='unavailable'?'unknown':'pending';
   const allDown=!local&&mode==='ovpn'&&ovpn.total>0&&ovpn.state==='disconnected';
   const states=[database.state,api.state,...(local?[]:[tunnelState])];
   const state=row.environmentStatus!=='ready'?'unknown':allDown?'disconnected':states.includes('failed')?'attention':states.includes('unknown')?'unknown':states.includes('stale')?'stale':states.includes('pending')?'pending':'healthy';
-  return {id:Number(row.id),name:row.name,slug:row.slug,environmentId:Number(row.environmentId),environmentStatus:row.environmentStatus,tenantStatus:row.status,timezone:snapshot?.timezone||'Asia/Damascus',connectionMode:mode,state,queued,checkedAt:snapshot?.checkedAt??null,database,api,ovpn:{...ovpn,state:tunnelState},reason:allDown?'جميع أنفاق الشبكة منقطعة':database.state==='failed'?database.reason:apiState==='failed'?'تعذّر الوصول إلى API لبعض الأجهزة':tunnelState==='failed'?'يوجد جهاز NAS منقطع':state==='stale'?'تحتاج القراءات إلى تحديث':state==='unknown'?'تعذّر التحقق من إحدى الخدمات':state==='pending'?'بانتظار اكتمال الفحوص':null};
+  const nasInventory=snapshot?.nasInventory??[];
+  const nasCount=usable?nasInventory.length:null;
+  return {nasInventory,nasCount,id:Number(row.id),name:row.name,slug:row.slug,environmentId:Number(row.environmentId),environmentStatus:row.environmentStatus,tenantStatus:row.status,timezone:snapshot?.timezone||'Asia/Damascus',connectionMode:mode,state,queued,checkedAt:snapshot?.checkedAt??null,database,api,ovpn:{...ovpn,state:tunnelState},reason:allDown?'جميع أنفاق الشبكة منقطعة':database.state==='failed'?database.reason:apiState==='failed'?'تعذّر الوصول إلى API لبعض الأجهزة':tunnelState==='failed'?'يوجد جهاز NAS منقطع':state==='stale'?'تحتاج القراءات إلى تحديث':state==='unknown'?'تعذّر التحقق من إحدى الخدمات':state==='pending'?'بانتظار اكتمال الفحوص':null};
  });
  const affected=new Map<number,{id:number;name:string;state:string;networks:number}>();
  for(const item of items)if(item.connectionMode==='ovpn')for(const gateway of item.ovpn.gateways){if(!gateway.unavailable&&!gateway.stale)continue;const previous=affected.get(gateway.id);affected.set(gateway.id,{id:gateway.id,name:gateway.name,state:gateway.unavailable?'unknown':'stale',networks:(previous?.networks??0)+1});}

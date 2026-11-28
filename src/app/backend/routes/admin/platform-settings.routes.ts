@@ -12,7 +12,7 @@ import { getLocalHostingSettings, saveLocalHostingSettings } from '../../control
 import {listDatabaseServers,inspectDatabaseServer,saveDatabaseServer,databaseServerHealth,setDatabaseServerAdmission} from '../../controllers/database-servers.controller';
 import {getSshConnection,inspectSshConnection,saveSshConnection,createSshTicket} from '../../services/ssh-terminal.service';
 import { env } from '../../config/env';
-import { getOvpnSettings, updateOvpnSettings, inspectOvpnGateway, applyOvpnGateway, getOvpnGatewayHealth, selectOvpnHealthDashboard } from '../../controllers/ovpn-settings.controller';
+import { getOvpnSettings, updateOvpnSettings, inspectOvpnGateway, applyOvpnGateway, getOvpnGatewayHealth, selectOvpnHealthDashboard, gatewayAddressCapacity, releaseGatewayReservation } from '../../controllers/ovpn-settings.controller';
 import { Router } from 'express';
 import { getContactPaymentSettingsController, updateContactPaymentSettingsController } from '../../controllers/platform-settings.controller';
 import { getMasterUiPreferences, saveMasterUiPreferences } from '../../controllers/ui-preferences.controller';
@@ -125,6 +125,8 @@ router.get('/contact-payment',getContactPaymentSettingsController);
 router.put('/contact-payment',updateContactPaymentSettingsController);
 router.get('/ovpn-gateways',getOvpnSettings);
 router.get('/ovpn-gateways/:id/health',getOvpnGatewayHealth);
+router.get('/ovpn-gateways/:id/capacity',gatewayAddressCapacity);
+router.post('/ovpn-gateways/:id/reservations/:reservationId/release',requireAuthOrigin,releaseGatewayReservation);
 router.put('/ovpn-gateways/:id/dashboard-health',selectOvpnHealthDashboard);
 router.post('/ovpn-gateways/inspect',inspectOvpnGateway);
 router.post('/ovpn-gateways/:id/inspect',inspectOvpnGateway);

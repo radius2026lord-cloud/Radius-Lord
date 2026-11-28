@@ -1,3 +1,4 @@
+import {readGatewayAddressCapacity,releaseUnusedGatewayReservation} from '../services/network-ovpn.service';
 import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes } from 'crypto';
 import { isIP } from 'net';
 import jwt from 'jsonwebtoken';
@@ -112,4 +113,27 @@ export async function selectOvpnHealthDashboard(req:AuthenticatedRequest,res:Res
   for(const row of gateways){const settings=JSON.parse(row.settings_json);const display=selected?row.id===id:(row.id===id?false:settings.display_health===true);if(settings.display_health!==display)await connection.query('UPDATE ovpn_gateways SET settings_json=?,updated_by_master_admin_id=? WHERE id=?',[JSON.stringify({...settings,display_health:display}),req.auth!.accountId,row.id]);}
   await writeAuditLog(req,{actionCode:'UPDATE',entityTypeCode:'PLATFORM_SETTINGS',entityId:id,description:selected?'اختيار خادم لعرض صحته في لوحة الخوادم':'إخفاء صحة الخادم من لوحة الخوادم',metadata:{selected}},connection);await connection.commit();return res.json({success:true});
  }catch(e){await connection.rollback();return res.status(400).json({message:errorMessage(e,'تعذر حفظ خيار العرض.')});}finally{connection.release();}
+}
+
+export async function gatewayAddressCapacity(req:AuthenticatedRequest,res:Response){
+ const id=Number(req.params.id);
+ if(!Number.isSafeInteger(id)||id<1)return res.status(400).json({message:'معرّف البوابة غير صالح.'});
+ res.setHeader('Cache-Control','no-store');
+ const connection=await db.pool.getConnection();
+ try{return res.json(await readGatewayAddressCapacity(connection,id));}
+ catch{return res.status(503).json({message:'تعذّر قراءة سعة عناوين CHR. تحقق من اتصال البوابة وتطابق النطاق المحفوظ.'});}
+ finally{connection.release();}
+}
+
+export async function releaseGatewayReservation(req:AuthenticatedRequest,res:Response){
+ const id=Number(req.params.id),reservationId=Number(req.params.reservationId);
+ if(![id,reservationId].every(value=>Number.isSafeInteger(value)&&value>0))return res.status(400).json({message:'معرّف الحجز أو البوابة غير صالح.'});
+ const connection=await db.pool.getConnection();
+ try{
+  const result=await releaseUnusedGatewayReservation(connection,id,reservationId);
+  await writeAuditLog(req,{actionCode:'UPDATE',entityTypeCode:'PLATFORM_SETTINGS',entityId:id,description:'تحرير عنوان OVPN محجوز مسبقًا',metadata:{reservationId,...result}});
+  return res.json({message:'تم تحرير الحجز.'});
+ }catch{
+  return res.status(409).json({message:'تعذّر تأكيد تحرير الحجز. حدّث القائمة وراجع ارتباط العنوان أو وجود جلسة نشطة.'});
+ }finally{connection.release();}
 }

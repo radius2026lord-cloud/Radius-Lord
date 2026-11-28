@@ -1,3 +1,4 @@
+import {isIP} from 'net';
 import {matchesNasRadiusClient} from './nas-diagnostics.service';
 import {ensureNasRadiusNoNat} from './nas-radius-no-nat.service';
 import {nasLicensePrefix,nasLicenseName,isLicenseNasName,namedNasOvpnName,ownsNamedNasOvpnName} from './nas-resource-identity.service';
@@ -419,6 +420,7 @@ async function saveNasApiSample(app:mysql.Connection,nasId:number,port:number,sa
     if(previousState!=='timeout')await recordNasActivity(app,nasId,'nas.radius.timeout',{counters:radiusCounters(old)}, {...details,responseState:'timeout',observedAt:radius.checkedAt},'failed','RADIUS_TIMEOUT');
     stateMap[key]='timeout';continue;
    }
+   if(ownRadius&&old.status==='ok'&&increased('accepts'))config.radiusLastAcceptAt=sample.receivedAt;
    const receivedResponse=increased('requests')&&(increased('accepts')||increased('rejects'));
    if(receivedResponse&&ownRadius){config.radiusLastResponseAt=sample.receivedAt;if(!observedRadiusState)observedRadiusState='responding';}
    if(receivedResponse&&['timeout','bad_reply','monitor_unavailable'].includes(previousState)){
@@ -440,7 +442,7 @@ async function saveNasApiSample(app:mysql.Connection,nasId:number,port:number,sa
   config.radiusDiagnosticStates=stateMap;
  }
  config.telemetrySamples=[...(Array.isArray(config.telemetrySamples)?config.telemetrySamples:[]),sample].slice(-36);config.telemetryLatest=sample;config.apiLastSuccessAt=sample.receivedAt;config.apiLastCheck={receivedAt:sample.receivedAt,ok:true,port,transport,...(sample.timezoneSync?{timezoneSync:sample.timezoneSync}:{}),...(gatewayId?{gatewayId}:{})};
- const keys=['telemetrySamples','telemetryLatest','apiLastSuccessAt','apiLastCheck','radiusLastResponseAt','radiusResponseHealth','radiusDiagnosticIncoming','radiusDiagnosticStates'].filter(key=>config[key]!==undefined);
+ const keys=['telemetrySamples','telemetryLatest','apiLastSuccessAt','apiLastCheck','radiusLastAcceptAt','radiusLastResponseAt','radiusResponseHealth','radiusDiagnosticIncoming','radiusDiagnosticStates'].filter(key=>config[key]!==undefined);
  await app.query('UPDATE '+table+' SET configuration_snapshot=JSON_SET(configuration_snapshot,'+keys.map(()=>"?,CAST(? AS JSON)").join(',')+') WHERE nas_id=?',[...keys.flatMap(key=>['$.'+key,JSON.stringify(config[key])]),nasId]);
  if(sample.version)await app.query('UPDATE lord_nas SET routeros_version=? WHERE id=?',[sample.version,nasId]);
 }
@@ -895,4 +897,73 @@ async function checkDirectNasApi(central:any,app:mysql.Connection,nasId:number,s
   }
   throw error;
  }finally{api?.close();}
+}
+
+async function gatewayAddressInventory(central:PoolConnection,api:RouterApi,g:any,gatewayId:number){
+ const settings=validateProvision({...g,certificate_mode:'existing',profile_mode:'existing',pool_mode:'existing'});
+ const ranges=poolRanges(settings);
+ const pools=await api.command('/ip/pool/print',{'.proplist':'name,ranges'},['?name='+settings.pool_name]);
+ if(pools.length!==1||pools[0].ranges!==ranges)fail('OVPN_POOL_CONFIGURATION_CHANGED');
+ const segments=ranges.split(',').map(range=>range.split('-').map(ipNumber));
+ const inPool=(address:string)=>isIP(address)===4&&segments.some(([first,last])=>ipNumber(address)>=first&&ipNumber(address)<=last);
+ const [tunnels]:any=await central.query(`SELECT t.id,t.environment_id,t.tenant_nas_id,t.reservation_slot,t.tunnel_username,t.tunnel_address,t.certificate_reference,t.status,n.name networkName
+  FROM nas_tunnels t JOIN tenant_environments e ON e.id=t.environment_id JOIN tenants n ON n.id=e.tenant_id WHERE t.ovpn_gateway_id=?`,[gatewayId]);
+ const secrets=await api.command('/ppp/secret/print',{'.proplist':'.id,name,comment,service,profile,remote-address,disabled'});
+ const sessions=await api.command('/ppp/active/print',{'.proplist':'name,address,service'});
+ const used=await api.command('/ip/pool/used/print',{'.proplist':'address,pool,owner'});
+ return {settings,segments,inPool,tunnels,secrets,sessions,used};
+}
+
+export async function readGatewayAddressCapacity(central:PoolConnection,gatewayId:number){
+ return withGateway(central,gatewayId,async(api,g)=>{
+  const {segments,inPool,tunnels,secrets,sessions,used}=await gatewayAddressInventory(central,api,g,gatewayId);
+  const total=segments.reduce((sum,[first,last])=>sum+last-first+1,0);
+  const assigned=new Set<string>(),reserved=new Set<string>(),held=new Set<string>();
+  for(const t of tunnels){
+   if(!inPool(t.tunnel_address))continue;
+   (t.tenant_nas_id?assigned:t.status==='reserved'?reserved:held).add(t.tunnel_address);
+  }
+  const occupied=new Set([...assigned,...reserved,...held,...[...secrets.map(x=>x['remote-address']),...sessions.map(x=>x.address),...used.map(x=>x.address)].filter(inPool)]);
+  const reservations=tunnels.filter((t:any)=>t.status==='reserved'&&t.tenant_nas_id==null).map((t:any)=>({
+   id:Number(t.id),networkName:String(t.networkName),environmentId:Number(t.environment_id),username:String(t.tunnel_username),address:String(t.tunnel_address),
+  }));
+  return {total,available:total-occupied.size,assigned:assigned.size,reserved:reserved.size,held:held.size,
+   other:[...occupied].filter(address=>!assigned.has(address)&&!reserved.has(address)&&!held.has(address)).length,
+   reservations,checkedAt:new Date().toISOString()};
+ });
+}
+
+export async function releaseUnusedGatewayReservation(central:PoolConnection,gatewayId:number,reservationId:number){
+ return withGateway(central,gatewayId,async(api,g)=>{
+  const {settings,tunnels,secrets,sessions,used}=await gatewayAddressInventory(central,api,g,gatewayId);
+  const t=tunnels.find((row:any)=>Number(row.id)===reservationId);
+  if(!t||t.tenant_nas_id!=null||t.status!=='reserved')fail('OVPN_RESERVATION_CONFLICT');
+  const username=String(t.tunnel_username),address=String(t.tunnel_address),environmentId=Number(t.environment_id),slot=Number(t.reservation_slot);
+  if(!Number.isSafeInteger(slot)||slot<1||isIP(address)!==4||t.certificate_reference!==username
+   ||!(ownsNamedNasOvpnName(username,environmentId,slot,'slot')||username===nasLicenseName(await nasLicensePrefix(central,environmentId),slot,'slot')
+    ||username==='rl_env_'+environmentId+'_slot_'+slot||/^lord_[0-9]{1,6}$/.test(username)))fail('OVPN_RESERVATION_CONFLICT');
+  const [claims]:any=await central.query("SELECT id FROM nas_tunnels WHERE ovpn_gateway_id=? AND id<>? AND (tunnel_address=? OR tunnel_username=?) LIMIT 1",[gatewayId,reservationId,address,username]);
+  const own=secrets.filter(row=>row.name===username);
+  if(claims.length||own.length>1||secrets.some(row=>row.name!==username&&row['remote-address']===address)
+   ||sessions.some(row=>row.name===username||row.address===address)||used.some(row=>row.address===address)
+   ||own.some(row=>!row['.id']||!ownsOvpnComment(row.comment,username,environmentId,0,slot)||row.service!=='ovpn'
+      ||row['remote-address']!==address||row.profile!==settings.ppp_profile))fail('OVPN_RESERVATION_CONFLICT');
+  const certs=await api.command('/certificate/print',{'.proplist':'.id,name,common-name,key-usage'},['?name='+username]);
+  if(certs.length>1||certs.some(row=>!row['.id']||row['common-name']!==username||!row['key-usage']?.includes('tls-client')))fail('OVPN_RESERVATION_CONFLICT');
+  if(own[0]&&!yes(own[0].disabled))await api.command('/ppp/secret/set',{'.id':own[0]['.id'],disabled:'yes'});
+  const active=await api.command('/ppp/active/print',{'.proplist':'name,address'});
+  const currentSecrets=await api.command('/ppp/secret/print',{'.proplist':'.id,name,remote-address'});
+  const usedNow=await api.command('/ip/pool/used/print',{'.proplist':'address'});
+  if(active.some(row=>row.name===username||row.address===address)
+   ||currentSecrets.some(row=>row['.id']!==own[0]?.['.id']&&(row.name===username||row['remote-address']===address))
+   ||usedNow.some(row=>row.address===address)){
+   if(own[0]&&!yes(own[0].disabled))await api.command('/ppp/secret/set',{'.id':own[0]['.id'],disabled:'no'});
+   fail('OVPN_RESERVATION_CONFLICT');
+  }
+  if(own[0])await api.command('/ppp/secret/remove',{'.id':own[0]['.id']});
+  if(certs[0])await api.command('/certificate/remove',{'.id':certs[0]['.id']});
+  const [removed]:any=await central.query("DELETE FROM nas_tunnels WHERE id=? AND ovpn_gateway_id=? AND tenant_nas_id IS NULL AND status='reserved'",[reservationId,gatewayId]);
+  if(removed.affectedRows!==1)fail('OVPN_RESERVATION_CONFLICT');
+  return {environmentId,address};
+ });
 }
