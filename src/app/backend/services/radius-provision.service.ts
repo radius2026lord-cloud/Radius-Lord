@@ -36,7 +36,8 @@ export async function applyRadiusDatabase(options:{sshServerId:number;radiusHost
 export async function radiusDatabaseHost(server:any,radiusHost:string){const [a,b]=await Promise.all([lookup(server.host,{all:true}),lookup(radiusHost,{all:true})]);return a.some(x=>b.some(y=>x.address===y.address))?'127.0.0.1':server.host;}
 export async function radiusAccountHosts(server:any,radiusHost:string){const address=(await lookup(radiusHost,{family:4})).address;return (await radiusDatabaseHost(server,radiusHost))==='127.0.0.1'?['localhost','127.0.0.1']:[address];}
 export async function grantRadiusAccounts(admin:mysql.Connection,server:any,radiusHost:string,username:string,password:string,databaseName:string){
- if(!/^rl(?:r|t)_[a-z0-9_]+$/.test(username)||!/^rl_(?:tenant_(?:zone_[0-9]+|[0-9]+_[a-f0-9]{16})|infrastructure_[a-z0-9_]+)$/.test(databaseName))error('RADIUS_DATABASE_SCOPE');
+ const managedDatabase=isManagedTenantDatabaseName(databaseName)||/^rl_infrastructure_[a-z0-9_]+$/.test(databaseName);
+ if(!/^rl(?:r|t)_[a-z0-9_]+$/.test(username)||!managedDatabase)error('RADIUS_DATABASE_SCOPE');
  const hosts=await radiusAccountHosts(server,radiusHost);
  for(const host of hosts){const account=mysql.escape(username)+'@'+mysql.escape(host);await admin.query(`CREATE USER IF NOT EXISTS ${account} IDENTIFIED BY ${mysql.escape(password)} WITH MAX_USER_CONNECTIONS 4`);
   await admin.query(`ALTER USER ${account} IDENTIFIED BY ${mysql.escape(password)} WITH MAX_USER_CONNECTIONS 4`);
