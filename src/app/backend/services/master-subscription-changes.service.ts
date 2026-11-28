@@ -2,7 +2,7 @@ import {readPrivateSetting,savePrivateSetting} from './radius-provision.service'
 import {db} from '../config/db';
 import {networkScope,validateLocalLicense,withNetwork} from './network-runtime.service';
 import {writeLocalLicense} from './environment-bootstrap.service';
-import {readNetworkOvpn,reserveNetworkNasCapacity} from './network-ovpn.service';
+import {readNetworkOvpn} from './network-ovpn.service';
 import {validLimits} from './subscription-environment.service';
 
 const paymentGroup='subscription_upgrade_payment';
@@ -123,7 +123,6 @@ export async function applySubscriptionChange(tenantId:number,kind:Kind,requeste
    const snapshot=target.reserveNas?await readNetworkOvpn(app):null;
    if(target.reserveNas){
     if(!snapshot||snapshot.environmentId!==Number(scope.environment_id)||snapshot.tenantId!==tenantId||snapshot.subscriptionId!==Number(scope.subscription_id))throw Error('CHANGE_NAS_SCOPE');
-    await reserveNetworkNasCapacity(connection,scope,snapshot,target.maxNas+target.additionalNas);
    }
    await app.beginTransaction();
    try{

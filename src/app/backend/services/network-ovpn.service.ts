@@ -93,7 +93,7 @@ export async function createNetworkNas(app:mysql.Connection,scope:any,managerId:
   await app.commit();return existingId;
  }
 
- const [count]:any=await app.query('SELECT COUNT(*) count FROM nas');if(snapshot.maxNas!==0&&Number(count[0].count)>=snapshot.maxNas+snapshot.additionalNas)fail('NAS_PLAN_LIMIT_REACHED');
+ const [count]:any=await app.query('SELECT COUNT(*) count FROM lord_nas WHERE archived_at IS NULL');if(snapshot.maxNas!==0&&Number(count[0].count)>=snapshot.maxNas+snapshot.additionalNas)fail('NAS_PLAN_LIMIT_REACHED');
  const [nas]:any=await app.query("INSERT INTO nas (nasname,shortname,type,secret,description) VALUES ('127.0.0.2',?,?,?,'Radius Lord managed OpenVPN')",[shortname,vendor,managedRadiusSecret]);
  const [local]:any=await app.query("INSERT INTO lord_nas (radius_nas_id,name,vendor,model,radius_services,coa_host,management_host,auth_port,acct_port,coa_port,is_enabled,location,description,created_by) VALUES (?,?,?,?,?,'127.0.0.2','127.0.0.2',?,?,?, ?,?,?,?)",[nas.insertId,name,vendor,model||null,services.join(','),snapshot.authPort,snapshot.accountingPort,3799,input.enabled===false?0:1,location||null,description||null,managerId]);
  await app.query('INSERT INTO nas_management_credentials (lord_nas_id,username,password_encrypted,encryption_key_id,updated_by) VALUES (?,?,?,?,?)',[local.insertId,apiUsername,encryptProvisioningSecret(apiPassword),'gateway-key-v1',managerId]);
@@ -211,36 +211,6 @@ export async function provisionNetworkNas(central:PoolConnection,app:mysql.Conne
  else await app.query(`INSERT INTO nas_ovpn_connections (nas_id,central_tunnel_id,central_gateway_id,server_host,server_port,transport_protocol,tunnel_username,tunnel_password_encrypted,encryption_key_id,tunnel_address,ca_certificate_reference,client_certificate_reference,client_private_key_encrypted,radius_server_address,configuration_snapshot,sync_version,synced_at) VALUES (?,?,?,?,?,'tcp',?,?,'gateway-key-v1',?,?,?,?,?,?,1,NOW(6))`,[nasId,tunnel.id,snapshot.gatewayId,snapshot.host,snapshot.port,username,tunnel.tunnel_password_encrypted,tunnel.tunnel_address,ca.name,username,encryptProvisioningSecret(keyPem),snapshot.radiusAddress,JSON.stringify(configuration)]);
  await app.commit();}catch(e){await app.rollback();throw e;}
  await central.query("UPDATE nas_tunnels SET status='awaiting_link' WHERE id=? AND status='provisioning'",[tunnel.id]);
- });
-}
-
-export async function reserveNetworkNasCapacity(central:PoolConnection,scope:any,snapshot:any,capacity:number){
- assertNasResourceScope(snapshot,scope);
- if(snapshot.connectionMode==='direct')return 0;
- if(!Number.isSafeInteger(capacity)||capacity<0)fail('NAS_CAPACITY_INVALID');if(capacity===0)return 0;
- return withGateway(central,snapshot.gatewayId,async(api,g)=>{
-  const o=validateProvision({...g,certificate_mode:'existing',profile_mode:'existing',pool_mode:'existing'}),inventory=await inspectRouter(api),current=preflightInventory(inventory,o);
-  if(!current.server||!(yes(current.server.enabled)||['false','no'].includes(current.server.disabled))||Number(current.server.port)!==o.ovpn_port||current.server.certificate!==o.certificate_name||current.server['default-profile']!==o.ppp_profile||(current.server.protocol??'tcp')!=='tcp'||!yes(current.server['require-client-certificate']))fail('OVPN_SERVER_CHANGED');
-  if(g.ovpn_host!==snapshot.host||Number(g.ovpn_port)!==snapshot.port||g.ppp_profile!==snapshot.profile||g.tunnel_cidr!==snapshot.cidr||g.server_tunnel_address!==snapshot.serverAddress||g.certificate_name!==snapshot.serverCertificate)fail('OVPN_GATEWAY_SNAPSHOT_CHANGED');
-  const certs=await api.command('/certificate/print',{'.proplist':'.id,name,common-name,issuer,ca,key-usage,private-key,fingerprint,expired,revoked'}),serverCert=certs.find(r=>r.name===o.certificate_name),cas=certs.filter(r=>r['key-usage']?.includes('key-cert-sign')&&yes(r['private-key'])&&!yes(r.expired)&&!revoked(r.revoked)),ca=(cas.find(r=>r.name===serverCert?.ca)||cas.find(r=>r['common-name']===serverCert?.issuer))??fail('OVPN_SIGNING_CA_REQUIRED');if(!ca?.fingerprint)fail('OVPN_SIGNING_CA_REQUIRED');
-  const [existing]:any=await central.query('SELECT * FROM nas_tunnels WHERE environment_id=? ORDER BY id',[scope.environment_id]);let nextSlot=1;
-  for(const tunnel of existing){if(tunnel.reservation_slot)continue;while(existing.some((r:any)=>Number(r.reservation_slot)===nextSlot))nextSlot++;await central.query('UPDATE nas_tunnels SET reservation_slot=? WHERE id=? AND reservation_slot IS NULL',[nextSlot,tunnel.id]);tunnel.reservation_slot=nextSlot++;}
-  let count=0;
-  for(let slot=1;slot<=capacity;slot++){
-   let tunnel=existing.find((r:any)=>Number(r.reservation_slot)===slot);if(tunnel?.tenant_nas_id)continue;if(tunnel?.status==='reserved')continue;
-   if(!tunnel){
-    const [reserved]:any=await central.query('SELECT tunnel_address FROM nas_tunnels WHERE ovpn_gateway_id=?',[snapshot.gatewayId]),used=await api.command('/ip/pool/used/print',{'.proplist':'pool,address'}),secrets=await api.command('/ppp/secret/print',{'.proplist':'remote-address'}),occupied=new Set([...reserved.map((r:any)=>r.tunnel_address),...used.map((r:any)=>r.address),...secrets.map((r:any)=>r['remote-address'])]);let address='';
-    for(const range of poolRanges(o).split(',')){const [a,b]=range.split('-').map(ipNumber);for(let n=a;n<=b;n++){const candidate=ipString(n);if(!occupied.has(candidate)){address=candidate;break;}}if(address)break;}if(!address)fail('OVPN_POOL_FULL');
-    const username=namedNasOvpnName(scope.name,Number(scope.environment_id),slot,'slot'),password=encryptProvisioningSecret(managedOvpnPassword),[insert]:any=await central.query("INSERT INTO nas_tunnels (environment_id,ovpn_gateway_id,tenant_nas_id,reservation_slot,tunnel_username,tunnel_password_encrypted,tunnel_address,certificate_reference,status) VALUES (?,?,NULL,?,?,?,?,?,'provisioning')",[scope.environment_id,snapshot.gatewayId,slot,username,password,address,username]);
-    const [rows]:any=await central.query('SELECT * FROM nas_tunnels WHERE id=?',[insert.insertId]);tunnel=rows[0];existing.push(tunnel);
-   }
-   const username=String(tunnel.tunnel_username),marker=ovpnTunnelComment(username,Number(scope.environment_id),Number(tunnel.tenant_nas_id||0),slot);
-   if(Number(tunnel.ovpn_gateway_id)!==snapshot.gatewayId||tunnel.certificate_reference!==username||!(ownsNamedNasOvpnName(username,Number(scope.environment_id),slot,'slot')||username===nasLicenseName(await nasLicensePrefix(central,Number(scope.environment_id)),slot,'slot')||/^lord_N[0-9]+_[0-9]{1,6}$/.test(username)||/^lord_[0-9]{1,6}$/.test(username)||/^rl_env_[0-9]+_slot_[0-9]+$/.test(username)))fail('OVPN_TUNNEL_OWNERSHIP');
-   const owned=await api.command('/ppp/secret/print',{'.proplist':'.id,name,comment,service,profile,remote-address,local-address'},['?name='+username]);if(owned.some(r=>!ownsOvpnComment(r.comment,username,Number(scope.environment_id),Number(tunnel.tenant_nas_id||0),slot)||r.profile!==o.ppp_profile||r['remote-address']!==tunnel.tunnel_address||r.service!=='ovpn'))fail('OVPN_SECRET_CONFLICT');for(const secret of owned)if(secret.comment!==marker)await api.command('/ppp/secret/set',{'.id':secret['.id'],comment:marker});if(!owned.length)await api.command('/ppp/secret/add',{name:username,password:decryptProvisioningSecret(tunnel.tunnel_password_encrypted),service:'ovpn',profile:o.ppp_profile,'remote-address':tunnel.tunnel_address,'local-address':o.server_tunnel_address,comment:marker});
-   let cert=certs.find(r=>r.name===username);if(cert&&(cert['common-name']!==username||!cert['key-usage']?.includes('tls-client')))fail('OVPN_CLIENT_CERT_CONFLICT');if(!cert){await api.command('/certificate/add',{name:username,'common-name':username,'key-size':'2048','days-valid':'825','key-usage':'digital-signature,key-encipherment,tls-client'});cert=(await api.command('/certificate/print',{'.proplist':'.id,name'},['?name='+username]))[0];}if(!cert?.['.id'])fail('OVPN_CLIENT_CERT_REQUIRED');if(!cert.fingerprint)await api.command('/certificate/sign',{'.id':cert['.id'],name:username,ca:ca.name},[],45000);cert=(await api.command('/certificate/print',{'.proplist':'.id,name,fingerprint,private-key,key-usage,expired,revoked,common-name'},['?name='+username]))[0];if(!cert?.fingerprint||!yes(cert['private-key'])||yes(cert.expired)||revoked(cert.revoked))fail('OVPN_CLIENT_CERT_NOT_READY');
-   await central.query("UPDATE nas_tunnels SET status='reserved' WHERE id=? AND tenant_nas_id IS NULL",[tunnel.id]);tunnel.status='reserved';count++;
-  }
-  return count;
  });
 }
 
