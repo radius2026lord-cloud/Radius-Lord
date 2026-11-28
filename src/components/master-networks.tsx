@@ -27,7 +27,8 @@ function matchesGateway(item:NetworkRow,filter:string){
  const id=Number(affected?filter.slice(9):filter);
  return Boolean(item.ovpn?.gateways?.some(gateway=>gateway.id===id&&(!affected||gatewayAffected(gateway))));
 }
-type NetworkRow={phpMyAdminUrl?:string|null;ovpn?:{gateways?:GatewayHealth[];state:TunnelState;total:number;connected:number;disconnected:number;readAt:string|null;history?:ConnectionEvent[];tunnels?:Tunnel[]};systemUrl?:string|null;planLimits?:{pppoe:number;nas:number}|null;upgradeRequest?:{requestedAt:string;requestedPppoeLimit:number|null;requestedNasLimit:number|null;includeRenewal:boolean}|null;renewalRequest?:{status:string;requestedAt:string;subscriptionId:number;expiresAt:string}|null;planName:string|null;startsAt:string|null;metrics:Metrics|null;metricsReadAt:string|null;metricsStatus:string;metricsStale:boolean;id:number;name:string;slug:string;status:string;licenseNumber:string;ownerName:string;environmentId:number|null;environmentStatus:string|null;databaseName:string|null;databaseServerName:string|null;subscriptionStatus:string|null;expiresAt:string|null;reportedAt:string|null;lastSeenAt:string|null;onlineUsers:number|null;activeSessions:number|null;databaseStatus:string|null;radiusStatus:string|null};
+type NetworkHealth={id:number;environmentId:number;state:string;reason:string|null;checkedAt:string|null;connectionMode:string;nasCount:number|null;nasInventory:Array<{id:number;name:string;enabled:boolean;configured?:boolean;authenticatedAt?:string|null;accountedAt?:string|null}>;api:{connected:number;devices:Array<{id:number;state:string;lastSuccessAt?:string|null}>};ovpn:{connected:number;state:string;tunnels?:Array<{nasId:number;state:string;lastSeenAt?:string|null}>}};
+type NetworkRow={hostingName?:string|null;provisioningStatus?:string|null;provisioningStep?:string|null;provisioningError?:string|null;phpMyAdminUrl?:string|null;ovpn?:{gateways?:GatewayHealth[];state:TunnelState;total:number;connected:number;disconnected:number;readAt:string|null;history?:ConnectionEvent[];tunnels?:Tunnel[]};systemUrl?:string|null;planLimits?:{pppoe:number;nas:number}|null;upgradeRequest?:{requestedAt:string;requestedPppoeLimit:number|null;requestedNasLimit:number|null;includeRenewal:boolean}|null;renewalRequest?:{status:string;requestedAt:string;subscriptionId:number;expiresAt:string}|null;planName:string|null;startsAt:string|null;metrics:Metrics|null;metricsReadAt:string|null;metricsStatus:string;metricsStale:boolean;id:number;name:string;slug:string;status:string;licenseNumber:string;ownerName:string;environmentId:number|null;environmentStatus:string|null;databaseName:string|null;databaseServerName:string|null;subscriptionStatus:string|null;expiresAt:string|null;reportedAt:string|null;lastSeenAt:string|null;onlineUsers:number|null;activeSessions:number|null;databaseStatus:string|null;radiusStatus:string|null};
 const labels:Record<string,string>={ready:"جاهزة",provisioning:"جارٍ التجهيز",pending:"بانتظار التجهيز",failed:"تحتاج معالجة",active:"نشط",disabled:"غير مفعّل",expired:"منتهي",healthy:"سليم",unknown:"غير معروف"};
 const label=(value:string|null)=>value?labels[value]||"غير محدد":"غير متاح";
 function date(value:string|null){if(!value)return "لم تصل قراءة";const d=new Date(value);return Number.isNaN(d.getTime())?"غير متاح":d.toLocaleString("ar");}
@@ -50,15 +51,6 @@ function hasTunnelReading(state:TunnelState){
  return state==="connected"||state==="disconnected"||state==="partial";
 }
 
-function NetworkTunnelBadge({ovpn}:{ovpn:NetworkRow["ovpn"]}){
- const state=ovpn?.state??"pending",display=tunnelLabels[state];
- const known=hasTunnelReading(state);
- return <ProjectInfoCard tone={display.tone} className="flex flex-wrap items-center gap-2 !p-2 text-xs">
-  <Router className="size-4 shrink-0"/><span>OpenVPN · {display.label}</span>
-  {known&&ovpn&&<bdi className="font-semibold tabular-nums">{ovpn.connected}/{ovpn.total}</bdi>}
- </ProjectInfoCard>;
-}
-
 function operationalState(item:NetworkRow,days:number,now:number){
  const expiry=expiryState(item,days,now);
  if(expiry==="expired")return "expired";
@@ -66,17 +58,20 @@ function operationalState(item:NetworkRow,days:number,now:number){
  if(expiry==="pending")return "pending";
  return expiry==="soon"?"soon":"active";
 }
-function networkState(item:NetworkRow,days:number,now:number){
- const expiry=expiryState(item,days,now);
- if(expiry==="expired")return {label:"اشتراك منتهٍ",tone:"border-amber-400 bg-amber-50 text-amber-800 dark:border-amber-400/40 dark:bg-amber-500/10 dark:text-amber-200",Icon:CalendarClock};
- if(expiry==="soon"&&item.status==="active")return {label:"قريب من الانتهاء",tone:"border-orange-400 bg-orange-50 text-orange-800 dark:border-orange-400/40 dark:bg-orange-500/10 dark:text-orange-200",Icon:CalendarClock};
- if(item.status==="disabled")return {label:"غير مفعّلة",tone:"border-slate-300 bg-slate-100 text-slate-700 dark:border-slate-500 dark:bg-slate-500/10 dark:text-slate-300",Icon:Power};
- if(item.subscriptionStatus==="expired")return {label:"اشتراك منتهٍ",tone:"border-amber-400 bg-amber-50 text-amber-800 dark:border-amber-400/40 dark:bg-amber-500/10 dark:text-amber-200",Icon:CalendarClock};
- if(item.environmentStatus==="failed")return {label:"تحتاج معالجة",tone:"border-rose-400 bg-rose-50 text-rose-700 dark:border-rose-400/40 dark:bg-rose-500/10 dark:text-rose-200",Icon:AlertTriangle};
- if(item.environmentStatus==="provisioning")return {label:"جارٍ التجهيز",tone:"border-violet-400 bg-violet-50 text-violet-700 dark:border-violet-400/40 dark:bg-violet-500/10 dark:text-violet-200",Icon:Activity};
- if(item.environmentStatus==="ready"&&item.status==="active")return {label:"مفعّلة",tone:"border-emerald-400 bg-emerald-50 text-emerald-700 dark:border-emerald-400/40 dark:bg-emerald-500/10 dark:text-emerald-200",Icon:CheckCircle2};
- return {label:"بانتظار التجهيز",tone:"border-blue-300 bg-blue-50 text-blue-700 dark:border-blue-300/40 dark:bg-blue-500/10 dark:text-blue-200",Icon:Clock3};
+function connectionState(item:NetworkRow,health?:NetworkHealth){
+ if(item.environmentStatus==="failed"||item.provisioningStatus==="failed")return "setup_failed";
+ if(item.environmentStatus!=="ready")return "setup";
+ if(health?.nasCount===0)return "empty";
+ if(health?.state==="stale")return "stale";
+ if(health?.state==="unknown")return "unknown";
+ if(item.ovpn?.state==="partial")return "partial";
+ if(health?.state==="disconnected"||item.ovpn?.state==="disconnected")return "disconnected";
+ if(health?.state==="attention")return "attention";
+ if(health?.nasInventory.some(device=>device.enabled&&(!device.configured||!device.authenticatedAt||!device.accountedAt)))return "radius_pending";
+ return health?.state==="healthy"?"healthy":"unknown";
 }
+const healthLabels:Record<string,string>={setup_failed:"تعثّر التجهيز",setup:"قيد التجهيز",empty:"لا توجد أجهزة NAS",partial:"اتصال جزئي",disconnected:"منقطعة",attention:"تحتاج متابعة",radius_pending:"بانتظار تحقق RADIUS",healthy:"اتصال سليم",stale:"قراءة قديمة",unknown:"حالة الاتصال غير مؤكدة"};
+
 function ConnectionRing({label,percent,tone,className=""}:{label:string;percent:number|null;tone:string;className?:string}){
  const color=tone.includes("rose")?"danger":tone.includes("amber")?"warning":tone.includes("emerald")?"success":tone.includes("violet")?"pending":"info";
  return <CircularProgress value={percent} label={label} caption="متصل" size={className?"md":"xs"} tone={color}/>;
@@ -188,11 +183,25 @@ export default function MasterNetworks({networkId}:{networkId?:number}){
  useEffect(()=>{const timer=setInterval(()=>setNow(Date.now()),60000);return()=>clearInterval(timer);},[]);
  const [reminderDays,setReminderDays]=useState(7);
  const [hasLoaded,setHasLoaded]=useState(false);
- const [environmentNotice,setEnvironmentNotice]=useState({message:"",error:""});
- async function copyFromList(value:string,label:string){
-  try{await copyNetworkValue(value);setEnvironmentNotice({message:`نُسخ ${label}.`,error:""});}
-  catch{setEnvironmentNotice({message:"",error:`تعذر نسخ ${label}.`});}
- }
+ const [expandedId,setExpandedId]=useState<number|null>(null);
+ const [health,setHealth]=useState<Record<number,NetworkHealth>>({});
+ const [connectionFilter,setConnectionFilter]=useState("all"),[linkMode,setLinkMode]=useState("all"),[setupFilter,setSetupFilter]=useState("all");
+ useEffect(()=>{setPage(1);},[connectionFilter,linkMode,setupFilter]);
+ useEffect(()=>{
+  const controller=new AbortController();
+  async function readHealth(){
+   if(document.visibilityState==="hidden")return;
+   try{
+    const response=await fetch("/api/billing/admin/network-health",{credentials:"include",cache:"no-store",signal:controller.signal});
+    if(!response.ok)throw Error();
+    const report=await response.json();
+    if(!controller.signal.aborted)setHealth(Object.fromEntries((report.items as NetworkHealth[]).map(item=>[item.environmentId,item])));
+   }catch{if(!controller.signal.aborted)setHealth({});}
+  }
+  void readHealth();
+  const timer=setInterval(()=>void readHealth(),30000);
+  return()=>{clearInterval(timer);controller.abort();};
+ },[revision]);
  const [query,setQuery]=useState(""),[filter,setFilter]=useState("all"),[filtersOpen,setFiltersOpen]=useState(false);
  const [subscriptionFilter,setSubscriptionFilter]=useState("all"),[readingFilter,setReadingFilter]=useState("all"),[serverFilter,setServerFilter]=useState("all");
  const [sort,setSort]=useState("name"),[descending,setDescending]=useState(false),[pageSize,setPageSize]=useState("50"),[page,setPage]=useState(1);
@@ -233,9 +242,12 @@ export default function MasterNetworks({networkId}:{networkId?:number}){
  &&(validityFilter==="all"||expiryState(item,reminderDays,now)===validityFilter)
  &&(serverFilter==="all"||item.databaseServerName===serverFilter)
  &&(readingFilter==="all"||(readingFilter==="fresh"?item.metricsStatus==="ok"&&!item.metricsStale:readingFilter==="failed"?item.metricsStatus==="unavailable":item.metricsStale))
+ &&(connectionFilter==="all"||connectionState(item,health[item.environmentId??0])===connectionFilter)
+ &&(linkMode==="all"||health[item.environmentId??0]?.connectionMode===linkMode)
+ &&(setupFilter==="all"||(setupFilter==="failed"?connectionState(item,health[item.environmentId??0])==="setup_failed":setupFilter==="ready"?item.environmentStatus==="ready":connectionState(item,health[item.environmentId??0])==="setup"))
  &&matchesNetworkQuery(item,query);
- const baseItems=useMemo(()=>items.filter(matchesFilters),[items,query,subscriptionFilter,readingFilter,serverFilter,validityFilter,requestFilter,tunnelFilter,gatewayFilter,reminderDays,now]);
- const filtered=useMemo(()=>baseItems.filter(item=>filter==="all"||operationalState(item,reminderDays,now)===filter).sort((a,b)=>{
+ const baseItems=useMemo(()=>items.filter(matchesFilters),[items,query,subscriptionFilter,readingFilter,serverFilter,validityFilter,requestFilter,tunnelFilter,gatewayFilter,reminderDays,now,health,connectionFilter,linkMode,setupFilter]);
+ const filtered=useMemo(()=>baseItems.filter(item=>filter==="all"||(filter==="follow-up"?["setup_failed","disconnected","partial","attention","radius_pending","stale","unknown"].includes(connectionState(item,health[item.environmentId??0])):operationalState(item,reminderDays,now)===filter)).sort((a,b)=>{
  if(sort==="expiry"){
  const left=a.expiresAt?Date.parse(a.expiresAt):NaN,right=b.expiresAt?Date.parse(b.expiresAt):NaN;
  if(!Number.isFinite(left)||!Number.isFinite(right))return Number.isFinite(left)?-1:Number.isFinite(right)?1:a.id-b.id;
@@ -243,8 +255,8 @@ export default function MasterNetworks({networkId}:{networkId?:number}){
  }
  const comparison=sort==="id"?a.id-b.id:sort==="subscribers"?(a.metrics?.totalSubscribers??-1)-(b.metrics?.totalSubscribers??-1):a.name.localeCompare(b.name,"ar");
  return descending?-comparison:comparison;
- }),[baseItems,filter,sort,descending,reminderDays,now]);
- const activeFilters=Number(subscriptionFilter!=="all")+Number(readingFilter!=="all")+Number(serverFilter!=="all")+Number(validityFilter!=="all")+Number(requestFilter!=="all")+Number(tunnelFilter!=="all")+Number(gatewayFilter!=="all");
+ }),[baseItems,filter,sort,descending,reminderDays,now,health]);
+ const activeFilters=Number(subscriptionFilter!=="all")+Number(readingFilter!=="all")+Number(serverFilter!=="all")+Number(validityFilter!=="all")+Number(requestFilter!=="all")+Number(tunnelFilter!=="all")+Number(gatewayFilter!=="all")+Number(connectionFilter!=="all")+Number(linkMode!=="all")+Number(setupFilter!=="all");
  const effectivePageSize=pageSize==="all"?Math.max(1,filtered.length):Number(pageSize);
  const pageCount=Math.max(1,Math.ceil(filtered.length/effectivePageSize));
  const currentPage=Math.min(page,pageCount);
@@ -285,15 +297,6 @@ export default function MasterNetworks({networkId}:{networkId?:number}){
   return()=>cancelAnimationFrame(frame);
  },[networkId,hasLoaded,hydrated,returnScroll]);
 
- function openNetwork(id:number){
-  const saved:NetworkListReturn={
-   query,filter,filtersOpen,subscriptionFilter,readingFilter,serverFilter,validityFilter,requestFilter,tunnelFilter,gatewayFilter,
-   sort,descending,pageSize,page:currentPage,
-   scrollTop:listRoot.current?.closest<HTMLElement>(".workspace-scroll")?.scrollTop??0,
-  };
-  try{sessionStorage.setItem(networkReturnKey,JSON.stringify(saved));}catch{}
-  router.push("/Dashboard/networks/"+id);
- }
  const serverOptions=[{value:"all",label:"كل الخوادم"},...Array.from(new Set(items.map(item=>item.databaseServerName).filter((name):name is string=>Boolean(name)))).map(name=>({value:name,label:name}))];
  const gatewayGroups=useMemo(()=>{
   const groups=new Map<number,{id:number;name:string;networks:number;affectedNetworks:number;total:number;disconnected:number;unknown:number;unavailable:boolean;stale:boolean}>();
@@ -314,7 +317,7 @@ export default function MasterNetworks({networkId}:{networkId?:number}){
  },[items]);
  function openGatewayAlert(id:number){
   setQuery("");setFilter("all");setSubscriptionFilter("all");setReadingFilter("all");setServerFilter("all");setValidityFilter("all");setRequestFilter("all");setTunnelFilter("all");
-  setGatewayFilter("affected:"+id);setFiltersOpen(true);
+  setConnectionFilter("all");setSetupFilter("all");setLinkMode("all");setGatewayFilter("affected:"+id);setFiltersOpen(true);
  }
  const states=[
  {value:"all",title:"كل الشبكات",Icon:Layers,tone:"info" as const,ink:"text-blue-700 dark:text-blue-200"},
@@ -326,8 +329,7 @@ export default function MasterNetworks({networkId}:{networkId?:number}){
  return <div ref={listRoot} dir="rtl" className="space-y-4">
  {networkId&&<div className="flex justify-end"><ProjectButton variant="back" onClick={()=>router.push("/Dashboard/networks")}><ArrowRight aria-hidden="true"/>العودة إلى الشبكات</ProjectButton></div>}
  {!networkId&&<>
- <FloatingNotice {...environmentNotice} onDismiss={()=>setEnvironmentNotice({message:"",error:""})}/>
- <CollectionToolbar hostingerStyle responsive title="الشبكات" description="الشبكات التي اكتمل تفعيل بيئتها، مع حالة اشتراكها وآخر مؤشرات التشغيل" icon={Network} view={view} onViewChange={setView} selectionMode={selectionMode} onSelectionModeChange={value=>{setSelectionMode(value);if(!value)setSelection(new Set());}} selectionAcrossViews showSelectionControl selectionLabel="تحديد الشبكات" allSelected={allVisibleSelected} onToggleAll={()=>setAll(visible.map(item=>item.id),!allVisibleSelected)} query={query} onQueryChange={setQuery} searchPlaceholder="بحث بالاسم، المالك، رقم البيئة أو الرخصة" searchAction={<button type="button" aria-label="تصفية الشبكات" aria-expanded={filtersOpen} aria-controls="master-network-filters" onClick={()=>setFiltersOpen(value=>!value)} className={`group inline-flex h-8 items-center gap-1.5 rounded-full px-2 text-[10px] font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 ${filtersOpen?"bg-[#eaf1f8] text-[#315d8b] dark:bg-blue-500/10 dark:text-blue-200":"text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-white/5"}`}><ListFilter className="h-3.5 w-3.5 text-[#547493]"/><span>تصفية</span>{activeFilters>0&&<span className="rounded-full bg-[#6684a3] px-1.5 text-white">{activeFilters}</span>}<ChevronDown className={`h-3 w-3 ${filtersOpen?"rotate-180":""}`}/></button>} primaryAction={<ProjectButton variant="secondary" disabled={refreshing} onClick={()=>setRevision(value=>value+1)}><RefreshCw className={refreshing?'animate-spin':''}/>تحديث</ProjectButton>}/>
+ <CollectionToolbar hostingerStyle responsive title="الشبكات" description="حالة الاشتراك والاتصال لكل شبكة" icon={Network} view={view} onViewChange={setView} selectionMode={selectionMode} onSelectionModeChange={value=>{setSelectionMode(value);if(!value)setSelection(new Set());}} selectionAcrossViews showSelectionControl selectionLabel="تحديد الشبكات" allSelected={allVisibleSelected} onToggleAll={()=>setAll(visible.map(item=>item.id),!allVisibleSelected)} query={query} onQueryChange={setQuery} searchPlaceholder="بحث بالاسم، المالك، رقم البيئة أو الرخصة" searchAction={<button type="button" aria-label="تصفية الشبكات" aria-expanded={filtersOpen} aria-controls="master-network-filters" onClick={()=>setFiltersOpen(value=>!value)} className={`group inline-flex h-8 items-center gap-1.5 rounded-full px-2 text-[10px] font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 ${filtersOpen?"bg-[#eaf1f8] text-[#315d8b] dark:bg-blue-500/10 dark:text-blue-200":"text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-white/5"}`}><ListFilter className="h-3.5 w-3.5 text-[#547493]"/><span>تصفية</span>{activeFilters>0&&<span className="rounded-full bg-[#6684a3] px-1.5 text-white">{activeFilters}</span>}<ChevronDown className={`h-3 w-3 ${filtersOpen?"rotate-180":""}`}/></button>} primaryAction={<ProjectButton variant="secondary" disabled={refreshing} onClick={()=>setRevision(value=>value+1)}><RefreshCw className={refreshing?'animate-spin':''}/>تحديث</ProjectButton>}/>
  {gatewayGroups.some(gateway=>gateway.affectedNetworks>0)&&<section aria-label="تنبيهات خوادم CHR" className="grid items-start gap-4 md:grid-cols-2">
   {gatewayGroups.filter(gateway=>gateway.affectedNetworks>0).map(gateway=><ProjectInfoCard key={gateway.id} tone={gateway.unavailable||gateway.stale?"warning":"danger"} className="min-w-0 space-y-3">
    <h2 className="flex min-w-0 items-center gap-2 font-semibold"><ProjectCardIcon icon={Server} tone={gateway.unavailable||gateway.stale?"warning":"danger"}/><span className="break-words">{gateway.name}</span></h2>
@@ -354,8 +356,12 @@ export default function MasterNetworks({networkId}:{networkId?:number}){
   ]}/>
  </ProjectFilterGroup>
  <ProjectFilterGroup icon={Database} title="خادم قاعدة البيانات" tone="server"><ProjectDropdown compact bareOptionIcons searchable value={serverFilter} onChange={setServerFilter} options={serverOptions}/></ProjectFilterGroup>
- {activeFilters>0&&<ProjectButton variant="ghost" onClick={()=>{setSubscriptionFilter("all");setReadingFilter("all");setServerFilter("all");setValidityFilter("all");setRequestFilter("all");setTunnelFilter("all");setGatewayFilter("all");}}>مسح التصفية</ProjectButton>}
+ <ProjectFilterGroup icon={Activity} title="صحة الاتصال" tone="connection"><ProjectDropdown compact value={connectionFilter} onChange={setConnectionFilter} options={[{value:"all",label:"كل الحالات"},...Object.entries(healthLabels).map(([value,label])=>({value,label}))]}/></ProjectFilterGroup>
+ <ProjectFilterGroup icon={Server} title="حالة البيئة" tone="server"><ProjectDropdown compact value={setupFilter} onChange={setSetupFilter} options={[{value:"all",label:"كل البيئات"},{value:"ready",label:"جاهزة"},{value:"setup",label:"قيد التجهيز"},{value:"failed",label:"متعثرّة"}]}/></ProjectFilterGroup>
+ <ProjectFilterGroup icon={Router} title="طريقة الربط" tone="connection"><ProjectDropdown compact value={linkMode} onChange={setLinkMode} options={[{value:"all",label:"كل الطرق"},{value:"ovpn",label:"OpenVPN"},{value:"direct",label:"ربط مباشر"}]}/></ProjectFilterGroup>
+ {(activeFilters>0||query||filter!=="all")&&<ProjectButton variant="ghost" onClick={()=>{setSubscriptionFilter("all");setReadingFilter("all");setServerFilter("all");setValidityFilter("all");setRequestFilter("all");setTunnelFilter("all");setGatewayFilter("all");setConnectionFilter("all");setSetupFilter("all");setLinkMode("all");setQuery("");setFilter("all");}}>مسح التصفية</ProjectButton>}
  </div>}
+ <div className="flex flex-wrap gap-2"><ProjectButton variant="secondary" aria-pressed={filter==="follow-up"} onClick={()=>setFilter(filter==="follow-up"?"all":"follow-up")}>تحتاج متابعة</ProjectButton><ProjectButton variant="secondary" aria-pressed={connectionFilter==="setup"} onClick={()=>setConnectionFilter(connectionFilter==="setup"?"all":"setup")}>قيد التجهيز</ProjectButton><ProjectButton variant="secondary" aria-pressed={connectionFilter==="empty"} onClick={()=>setConnectionFilter(connectionFilter==="empty"?"all":"empty")}>لا توجد أجهزة NAS</ProjectButton></div>
  <div role="group" aria-label="تصفية حسب حالة الشبكة" className="grid items-stretch gap-4 min-[480px]:grid-cols-2 md:grid-cols-3 xl:grid-cols-5">
  {states.map(({value,title,Icon,tone,ink})=>{const count=value==="all"?baseItems.length:baseItems.filter(item=>operationalState(item,reminderDays,now)===value).length,percent=baseItems.length?Math.round(count/baseItems.length*100):0;
  return <ProjectButton key={value} variant="secondary" aria-pressed={filter===value} onClick={()=>setFilter(current=>current===value?"all":value)} className="group !h-auto !min-h-0 !w-full !justify-start !rounded-[18px] !border-0 !bg-transparent !p-0 !shadow-none">
@@ -373,46 +379,32 @@ export default function MasterNetworks({networkId}:{networkId?:number}){
  {gatewayFilter!=="all"&&<div className="flex flex-wrap items-center gap-2 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs dark:border-amber-400/20 dark:bg-amber-500/10"><Server className="size-4 text-amber-600"/><span>{gatewayFilter.startsWith("affected:")?"الشبكات المتأثرة على ":"الشبكات المرتبطة بـ "}{gatewayGroups.find(gateway=>gateway.id===Number(gatewayFilter.replace("affected:","")))?.name??"CHR"}</span><ProjectButton variant="ghost" onClick={()=>setGatewayFilter("all")}><X/>مسح</ProjectButton></div>}
  <BulkSelectionBar count={selection.size} noun="الشبكات" allSelected={allVisibleSelected} onToggleAll={()=>setAll(visible.map(item=>item.id),!allVisibleSelected)} onClearSelection={()=>setSelection(new Set())}/>
  {hasLoaded&&error&&<ProjectInfoCard tone="warning" role="status">تعذر تحديث القائمة. تُعرض آخر بيانات متاحة.</ProjectInfoCard>}
- {loading?<CollectionState loading>جارٍ تحميل الشبكات…</CollectionState>:error&&!hasLoaded?<CollectionState><p role="alert">{error}</p><ProjectButton onClick={()=>setRevision(value=>value+1)}>إعادة المحاولة</ProjectButton></CollectionState>:!filtered.length?<CollectionState>لا توجد شبكات مطابقة.</CollectionState>:<CollectionGrid className={view==="row"?"!grid-cols-1":""}>{visible.map(item=>{const state=networkState(item,reminderDays,now),StateIcon=state.Icon;return <CollectionCard hostingerStyle key={item.id} selectionMode={selectionMode} selected={selection.has(item.id)} onToggle={()=>toggle(item.id)} onOpen={()=>openNetwork(item.id)}>
- <div className={view==="row"?"grid min-w-0 items-stretch gap-3 lg:grid-cols-[minmax(210px,260px)_minmax(0,1fr)]":"space-y-4"}>
- <section aria-label="هوية الشبكة" className="min-w-0 space-y-3 rounded-[20px] border border-[#e4e4e7] p-3 dark:border-white/[.12] dark:bg-[#0d243b]">
- <div className="flex flex-wrap items-center gap-2"><span aria-label={"معرّف الشبكة "+item.id+" · "+state.label} className={`inline-flex items-center gap-1 rounded-full border-2 px-2.5 py-1 text-xs font-semibold ${state.tone}`}><Hash className="h-3.5 w-3.5"/>{item.id}</span><h3 className="min-w-0 break-words text-sm font-semibold">{item.name}</h3></div>
- <span className={`inline-flex max-w-full items-center gap-1.5 rounded-full border px-2 py-1 text-xs ${state.tone}`}><StateIcon className="size-4 shrink-0"/>{state.label}</span>
- <dl className="grid min-w-0 grid-cols-2 gap-2 border-t border-slate-200 pt-3 text-xs dark:border-white/10">
-  <div className="min-w-0"><dt className="flex items-center gap-1 text-slate-500 dark:text-slate-400"><UserRound className="size-4 shrink-0 text-violet-500"/>المالك</dt><dd className="mt-1 break-words">{item.ownerName||"غير محدد"}</dd></div>
-  <div className="min-w-0"><dt className="flex items-center gap-1 text-slate-500 dark:text-slate-400"><ShieldCheck className="size-4 shrink-0 text-blue-500"/>الاشتراك</dt><dd className="mt-1 break-words">{subscriptionLabels[expiryState(item,reminderDays,now)]}</dd></div>
- </dl>
- <EnvironmentNumber id={item.environmentId} onCopy={value=>void copyFromList(value,"رقم البيئة")}/>
- {(item.ovpn?.gateways??[]).map(gateway=><p key={gateway.id} className="break-words text-xs">بوابة CHR · <bdi>{gateway.name} (#{gateway.id})</bdi></p>)}
- <NetworkTunnelBadge ovpn={item.ovpn}/>
- </section>
- <section aria-label="اشتراك الشبكة ومؤشرات التشغيل" className="min-w-0 space-y-3 rounded-[20px] border border-[#e4e4e7] p-3 dark:border-white/[.12] dark:bg-[#0d243b]">
- <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-  <span className="flex items-center gap-2 font-semibold"><Activity className="size-4 text-blue-500"/>اشتراك الشبكة ومؤشرات التشغيل</span>
-  <span className={item.metricsStatus==="unavailable"||item.metricsStale?"text-amber-700 dark:text-amber-300":"text-slate-500 dark:text-slate-400"}>{readingLabel(item)}</span>
- </div>
- <SubscriptionDates item={item} days={reminderDays} now={now}/>
- <div className={view==="row"?"grid min-w-0 items-stretch gap-3 xl:grid-cols-3":"grid min-w-0 items-stretch gap-3"}>
- <ConnectionChart title="حسابات PPPoE" connected={item.metrics?.connectedPppoeAccounts} total={item.metrics?.totalPppoeAccounts} sessions={item.metrics?.activeSessions} Icon={Wifi} tone="text-emerald-600 dark:text-emerald-300"/>
- <ConnectionChart title="حسابات الهوتسبوت" connected={item.metrics?.connectedHotspotAccounts} total={item.metrics?.totalHotspotAccounts} sessions={item.metrics?.hotspotSessions} Icon={Wifi} tone="text-violet-600 dark:text-violet-300"/>
- <ConnectionChart title="NAS عبر OpenVPN" connected={item.ovpn&&hasTunnelReading(item.ovpn.state)?item.ovpn.connected:undefined} total={item.ovpn?.total} Icon={Router} tone="text-sky-600 dark:text-sky-300"/>
- </div>
- <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-slate-50 p-3 text-xs dark:bg-white/[.03]"><p className="flex items-center gap-1.5"><Users className="h-4 w-4 text-blue-500"/>ملفات مشتركي PPPoE · {item.metrics?.totalSubscribers??"—"}</p><p>الجدد خلال 24 ساعة · {item.metrics?.newSubscribers24h??"—"}</p></div>
- </section>
- </div>
- <footer className="mt-4 space-y-3 border-t border-slate-200 pt-3 dark:border-white/10">
- <details onClick={event=>event.stopPropagation()} onKeyDown={event=>event.stopPropagation()} className="rounded-xl border border-slate-200 px-3 py-2 text-xs dark:border-white/10">
- <summary className="cursor-pointer text-slate-600 dark:text-slate-300"><Database className="mx-1 inline h-4 w-4 text-violet-500"/>التفاصيل التقنية</summary>
- <dl className="mt-3 grid min-w-0 gap-3 sm:grid-cols-2"><div><dt className="text-slate-500 dark:text-slate-400">قاعدة البيانات</dt><dd className="mt-1 break-all"><DatabaseActions item={item} copy={value=>void copyFromList(value,"اسم قاعدة البيانات")}/></dd></div><div><dt className="flex items-center gap-1 text-slate-500 dark:text-slate-400"><Server className="h-3.5 w-3.5 text-sky-500"/>الخادم</dt><dd className="mt-1 break-words">{item.databaseServerName||"غير محدد"}</dd></div></dl>
- </details>
- <div className="flex flex-wrap items-center justify-between gap-2 text-[10px]"><p className="flex items-start gap-1.5 text-slate-500 dark:text-slate-400"><CalendarClock className="h-3.5 w-3.5 shrink-0"/><span>آخر قراءة · {date(item.metricsReadAt)}</span></p><p className={item.metricsStatus==="unavailable"||item.metricsStale?"text-amber-700 dark:text-amber-300":"text-slate-500 dark:text-slate-400"}>{readingLabel(item)}</p></div>
- </footer>
- </CollectionCard>})}</CollectionGrid>}
+ {loading?<CollectionState loading>جارٍ تحميل الشبكات…</CollectionState>:error&&!hasLoaded?<CollectionState><p role="alert">{error}</p><ProjectButton onClick={()=>setRevision(value=>value+1)}>إعادة المحاولة</ProjectButton></CollectionState>:!filtered.length?<CollectionState>لا توجد شبكات مطابقة.</CollectionState>:<CollectionGrid className={view==="row"?"!grid-cols-1":""}>{visible.map(item=>{
+  const reading=health[item.environmentId??0],state=connectionState(item,reading),expanded=expandedId===item.id;
+  const toggleDetails=()=>setExpandedId(current=>current===item.id?null:item.id);
+  const connected=reading?.connectionMode==="direct"?reading.api.connected:reading?.ovpn.connected;
+  return <div key={item.id} className={expanded?"min-w-0 space-y-3 col-span-full":"min-w-0"}>
+   <CollectionCard hostingerStyle selectionMode={selectionMode} selected={selection.has(item.id)} onToggle={()=>toggle(item.id)} onOpen={toggleDetails}>
+    <button type="button" aria-expanded={expanded} aria-controls={`network-details-${item.id}`} onClick={event=>{event.stopPropagation();if(selectionMode)toggle(item.id);else toggleDetails();}} className="flex w-full flex-wrap items-center justify-between gap-3 rounded-xl text-right">
+     <span className="flex min-w-0 items-center gap-2"><ProjectCardIcon icon={Network}/><span className="min-w-0"><strong className="block break-words">{item.name}</strong><small>{item.ownerName||"مالك غير محدد"} · <bdi>#{item.id}</bdi></small></span></span>
+     <span className="flex flex-wrap items-center gap-2 text-xs">
+      <span className="rounded-full bg-blue-500/10 px-2 py-1">الاشتراك · {subscriptionLabels[expiryState(item,reminderDays,now)]}</span>
+      <span className={`rounded-full px-2 py-1 ${state==="healthy"?"bg-emerald-500/10 text-emerald-700 dark:text-emerald-300":"bg-amber-500/10 text-amber-800 dark:text-amber-200"}`}>{healthLabels[state]}</span>
+      {reading?.nasCount!=null&&reading.nasCount>0&&<span><bdi>{["unknown","stale"].includes(state)?"—":connected}/{reading.nasCount}</bdi> أجهزة متصلة</span>}
+      {reading?.checkedAt&&<span>آخر فحص · {date(reading.checkedAt)}</span>}
+      <ChevronDown className={`size-4 ${expanded?"rotate-180":""}`}/>
+     </span>
+    </button>
+    {(reading?.reason||item.provisioningError)&&<p className="mt-2 break-words text-xs text-slate-500 dark:text-slate-300">{item.provisioningError||reading?.reason}</p>}
+   </CollectionCard>
+   {expanded&&<div id={`network-details-${item.id}`}><InlineNetworkDetails item={item} health={reading} days={reminderDays} now={now} onRefresh={()=>setRevision(value=>value+1)}/></div>}
+  </div>;
+ })}</CollectionGrid>}
  <div className="flex items-center justify-between"><ProjectButton variant="secondary" disabled={currentPage===1} onClick={()=>setPage(currentPage-1)}>السابق</ProjectButton><span className="text-xs">{currentPage} / {pageCount}</span><ProjectButton variant="secondary" disabled={currentPage===pageCount} onClick={()=>setPage(currentPage+1)}>التالي</ProjectButton></div>
  </>}
  {networkId&&loading&&<CollectionState loading>جارٍ تحميل ملف الشبكة…</CollectionState>}
  {networkId&&!loading&&!selected&&<CollectionState>{error?<><p role="alert">{error}</p><ProjectButton onClick={()=>setRevision(value=>value+1)}>إعادة المحاولة</ProjectButton></>:"الشبكة غير موجودة أو غير متاحة."}</CollectionState>}
- {selected&&<NetworkDetails item={selected} days={reminderDays} now={now} error={error} refreshing={refreshing} onRefresh={()=>setRevision(value=>value+1)}/>}
+ {selected&&<NetworkDetails item={selected} health={health[selected.environmentId??0]} days={reminderDays} now={now} error={error} refreshing={refreshing} onRefresh={()=>setRevision(value=>value+1)}/>}
  </div>;
 }
 
@@ -462,9 +454,34 @@ function TunnelTimeline({tunnel,events,now}:{tunnel:Tunnel;events:ConnectionEven
  </div>;
 }
 
-function NetworkDetails({item,days,now,error,refreshing,onRefresh}:{item:NetworkRow;days:number;now:number;error:string;refreshing:boolean;onRefresh:()=>void}){
+function InlineNetworkDetails({item,health,days,now,onRefresh}:{item:NetworkRow;health?:NetworkHealth;days:number;now:number;onRefresh:()=>void}){
+ const [detail,setDetail]=useState<NetworkRow|null>(null),[error,setError]=useState(""),[revision,setRevision]=useState(0),[loading,setLoading]=useState(true);
+ useEffect(()=>{
+  const controller=new AbortController();
+  setLoading(true);
+  fetch(`/api/billing/admin/networks?networkId=${item.id}`,{credentials:"include",cache:"no-store",signal:controller.signal})
+   .then(async response=>{const data=await response.json();if(!response.ok||!data.items?.[0])throw Error(data.message||"تعذر تحميل التفاصيل.");if(!controller.signal.aborted){setDetail(data.items[0]);setError("");}})
+   .catch(reason=>{if(!controller.signal.aborted)setError(reason.message);})
+   .finally(()=>{if(!controller.signal.aborted)setLoading(false);});
+  return()=>controller.abort();
+ },[item.id,item.environmentId,item.metricsReadAt,item.ovpn?.readAt,revision]);
+ return <NetworkDetails item={detail??item} health={health} days={days} now={now} error={error} refreshing={loading} onRefresh={()=>{setRevision(value=>value+1);onRefresh();}}/>;
+}
+
+function NetworkDetails({item,health,days,now,error,refreshing,onRefresh}:{item:NetworkRow;health?:NetworkHealth;days:number;now:number;error:string;refreshing:boolean;onRefresh:()=>void}){
  const [notice,setNotice]=useState({message:"",error:"",warning:""});
- const [checking,setChecking]=useState(false);
+ const [checking,setChecking]=useState(false),[diagnosing,setDiagnosing]=useState(false);
+ async function diagnose(){
+  if(diagnosing||!item.environmentId)return;
+  setDiagnosing(true);
+  try{
+   const response=await fetch(`/api/billing/admin/network-health/${item.environmentId}/check`,{method:"POST",credentials:"include",headers:{"Content-Type":"application/json"},body:"{}"});
+   const payload=await response.json();
+   if(!response.ok)throw Error(payload.message||"تعذر طلب التشخيص.");
+   setNotice({message:payload.message,error:"",warning:""});
+  }catch(error){setNotice({message:"",error:error instanceof Error?error.message:"تعذر طلب التشخيص.",warning:""});}
+  finally{setDiagnosing(false);}
+ }
  const [checkSummary,setCheckSummary]=useState("");
  const [checkWaitUntil,setCheckWaitUntil]=useState(0);
  const [checkClock,setCheckClock]=useState(()=>Date.now());
@@ -489,7 +506,7 @@ function NetworkDetails({item,days,now,error,refreshing,onRefresh}:{item:Network
  const filteredHistory=history.filter(event=>historyNas==="all"||String(event.tunnelId)===historyNas);
  const affectedGateways=Array.from(new Set(tunnels.filter(tunnel=>tunnel.state==="disconnected").map(tunnel=>tunnel.gateway)));
 
- const environment=item.status!=="active"?"موقوفة":label(item.environmentStatus);
+ const environment=item.environmentStatus?label(item.environmentStatus):"لم تُجهّز";
  const readAt=Date.parse(item.metricsReadAt??"");
  const elapsed=Number.isFinite(readAt)?Math.max(0,Math.floor((now-readAt)/60000)):null;
  const reading=elapsed===null?readingLabel(item):`${readingLabel(item)} · آخر قراءة منذ ${elapsed.toLocaleString("ar")} دقيقة`;
@@ -543,27 +560,33 @@ function NetworkDetails({item,days,now,error,refreshing,onRefresh}:{item:Network
     <div className="flex flex-wrap items-center gap-2"><ProjectCardIcon icon={Network}/><h1 className="break-words text-xl font-bold">{item.name}</h1></div>
     <div className="flex flex-wrap items-center gap-3 text-sm"><span className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 font-semibold ${connectionInk}`}><Hash className="size-4"/>{item.id}</span><span className="flex items-center gap-1.5"><UserRound className="size-4 text-violet-500"/>{item.ownerName||"المالك غير محدد"}</span></div>
     <EnvironmentNumber id={item.environmentId} onCopy={value=>void copy(value,"نُسخ رقم البيئة.")}/>
+    <dl className="grid gap-3 text-xs sm:grid-cols-2"><div><dt>الاستضافة</dt><dd>{item.hostingName||"غير محددة"}</dd></div><div><dt>قاعدة البيانات</dt><dd><DatabaseActions item={item} copy={value=>void copy(value,"نُسخ اسم قاعدة البيانات.")}/></dd></div></dl>
+    {portal&&<div className="flex flex-wrap items-center gap-2 text-xs"><bdi className="break-all">{portal}</bdi><ProjectButton variant="ghost" onClick={()=>void copy(portal,"نُسخ رابط البوابة.")}><Copy/>نسخ الرابط</ProjectButton></div>}
     {item.licenseNumber&&<div className="flex flex-wrap items-center gap-2 text-xs">الرخصة <bdi className="break-all font-mono">{item.licenseNumber}</bdi><ProjectButton variant="ghost" aria-label="نسخ الرخصة" onClick={()=>void copy(item.licenseNumber,"تم نسخ رقم الرخصة.")}><Copy className="size-4"/></ProjectButton></div>}
    </div>
    <div className="flex flex-wrap items-center gap-2">
     {portal&&<ProjectButton onClick={()=>window.open(portal,"_blank","noopener,noreferrer")}><ExternalLink className="size-4"/>فتح واجهة الشبكة</ProjectButton>}
-    {item.environmentStatus==="ready"&&<ProjectButton variant="secondary" onClick={()=>setRecoveryOpen(true)}><KeyRound className="size-4 text-violet-600 dark:text-violet-300"/>استعادة وصول مدير الشبكة</ProjectButton>}
+    {item.environmentStatus==="ready"&&<ProjectButton variant="secondary" onClick={()=>setRecoveryOpen(true)}><KeyRound className="size-4 text-violet-600 dark:text-violet-300"/>إعادة تعيين كلمة المرور</ProjectButton>}
+    {item.environmentStatus==="ready"&&<ProjectButton variant="secondary" disabled={diagnosing} onClick={()=>void diagnose()}><Activity/>{diagnosing?"جارٍ طلب التشخيص…":"تشخيص"}</ProjectButton>}
     <ProjectButton variant="secondary" onClick={()=>void copy(summary,"تم نسخ ملخص الشبكة.")}><Copy className="size-4"/>نسخ ملخص الشبكة</ProjectButton>
     <ProjectButton variant="ghost" disabled={refreshing} onClick={onRefresh}><RefreshCw className={`size-4 ${refreshing?"animate-spin":""}`}/>تحديث</ProjectButton>
    </div>
   </ProjectInfoCard>
-  <nav aria-label="أقسام ملف الشبكة" className="flex flex-wrap gap-2">
-   {[{href:"#network-connection",label:"الاتصال",Icon:Router},{href:"#network-overview",label:"الحسابات",Icon:Users},{href:"#network-subscription",label:"الاشتراك",Icon:Package},{href:"#network-ovpn",label:"أجهزة NAS",Icon:Server},{href:"#network-history",label:"سجل الاتصال",Icon:History}].map(({href,label,Icon})=><a key={href} href={href} className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-white px-3 py-2 text-xs transition-colors hover:border-blue-300 hover:text-blue-600 dark:border-white/10 dark:bg-white/[.03] dark:hover:text-blue-300"><Icon className="size-4 text-blue-500"/>{label}</a>)}
-  </nav>
+  <ProjectInfoCard className="space-y-2">
+   <h2 className="font-semibold">التجهيز</h2><p className="text-sm">{environment}</p>
+   {item.provisioningStep&&<p className="text-xs">آخر مرحلة · <bdi>{item.provisioningStep}</bdi></p>}
+   {item.provisioningError&&<p className="text-xs text-rose-700 dark:text-rose-300"><bdi>{item.provisioningError}</bdi></p>}
+   {item.provisioningStatus==="failed"&&<a className="text-xs underline" href="/Dashboard/subscriptions/provisioning">متابعة طلب التجهيز</a>}
+  </ProjectInfoCard>
   <div id="network-connection" aria-label="حالة الشبكة" className="grid items-stretch gap-3 lg:grid-cols-[minmax(0,2fr)_minmax(230px,1fr)]">
    <ProjectInfoCard tone={tunnelDisplay.tone} className="flex min-w-0 flex-wrap items-center gap-4 sm:flex-nowrap sm:gap-5">
     <ConnectionRing label="نسبة أجهزة NAS المتصلة" percent={connectionPercent} tone={connectionInk} className="sm:size-24"/>
     <div className="min-w-0 flex-1 space-y-2">
      <div className="flex flex-wrap items-center justify-between gap-2">
-      <p className="flex items-center gap-2 text-xs"><ConnectionIcon className={`size-4 shrink-0 ${connectionInk}`}/>اتصال الشبكة عبر OpenVPN</p>
+      <p className="flex items-center gap-2 text-xs"><ConnectionIcon className={`size-4 shrink-0 ${connectionInk}`}/>{health?.connectionMode==="direct"?"اتصال الشبكة بالربط المباشر":"اتصال الشبكة عبر OpenVPN"}</p>
       {item.environmentStatus==="ready"&&(ovpn?.total??0)>0&&<ProjectButton variant="secondary" disabled={checking||checkWait>0} onClick={()=>void checkConnection()}><RefreshCw className={checking?"animate-spin":""}/>{checking?"جارٍ الفحص…":checkWait>0?"إعادة الفحص بعد "+checkWait+" ث":"فحص الاتصال الآن"}</ProjectButton>}
      </div>
-     <h2 className={`text-lg font-bold ${connectionInk}`}>{tunnelDisplay.label}</h2>
+     <h2 className={`text-lg font-bold ${connectionInk}`}>{healthLabels[connectionState(item,health)]}</h2>
      {checkSummary&&<p role="status" className="text-xs">{checkSummary}</p>}
      {connectionPercent!==null&&ovpn&&<p className="text-sm"><bdi className="font-semibold">{ovpn.connected} / {ovpn.total}</bdi> أجهزة NAS متصلة</p>}
      {ovpn&&hasTunnelReading(tunnelStatus)&&<div className="flex flex-wrap gap-2 text-xs"><span className="rounded-full bg-emerald-500/10 px-2 py-1 text-emerald-700 dark:text-emerald-300">متصل {ovpn.connected}</span><span className="rounded-full bg-rose-500/10 px-2 py-1 text-rose-700 dark:text-rose-300">منقطع {ovpn.disconnected}</span></div>}
@@ -617,7 +640,16 @@ function NetworkDetails({item,days,now,error,refreshing,onRefresh}:{item:Network
      <span>تسميات RADIUS للتجهيز الجديد</span>
      {["auth","acct","nonat"].map(kind=>{const name=`rl-e${item.environmentId}-radius-${kind}`;return <ProjectButton key={kind} variant="ghost" aria-label={`نسخ ${name}`} onClick={()=>void copy(name,"نُسخ اسم القاعدة.")}><bdi dir="ltr">{name}</bdi><Copy className="size-3.5"/></ProjectButton>;})}
     </div>}
-    {!tunnels.length?<p className="text-sm">{ovpn?.state==="unlinked"?"لا توجد أجهزة NAS مرتبطة عبر OpenVPN.":"بانتظار بيانات أجهزة NAS."}</p>:
+    {health?.nasInventory.length? <ul className="grid gap-3 sm:grid-cols-2">{health.nasInventory.map(nas=>{
+     const api=health.api.devices.find(device=>device.id===nas.id),tunnel=health.ovpn.tunnels?.find(device=>device.nasId===nas.id);
+     const link=health.connectionMode==="direct"?api?.state==="ok":tunnel?.state==="connected";
+     const diagnostic=health.state==="stale"?"قراءة قديمة":!nas.enabled?"متوقف":nas.configured===false?"التجهيز غير مكتمل":link?nas.authenticatedAt&&nas.accountedAt?"تم التحقق من RADIUS":"متصل · بانتظار تحقق RADIUS":tunnel?.state==="disconnected"?"النفق منقطع":"بانتظار الاتصال";
+     return <li key={nas.id} className="rounded-xl border border-slate-200 p-3 text-xs dark:border-white/10">
+      <strong>{nas.name}</strong><p className="mt-1">{diagnostic}</p>
+      <dl className="mt-2 grid gap-2 sm:grid-cols-2"><div><dt>آخر اتصال</dt><dd>{date((health.connectionMode==="direct"?api?.lastSuccessAt:tunnel?.lastSeenAt)??null)}</dd></div><div><dt>API</dt><dd>{api?.state==="ok"?"متاح":api?.state==="failed"?"متعذر":"غير مؤكد"}</dd></div><div><dt>المصادقة</dt><dd>{date(nas.authenticatedAt??null)}</dd></div><div><dt>المحاسبة</dt><dd>{date(nas.accountedAt??null)}</dd></div></dl>
+     </li>;
+    })}</ul>:null}
+    {!tunnels.length?<p className="text-sm">{health?.connectionMode==="direct"?"طريقة الربط: مباشر":ovpn?.state==="unlinked"?"لا توجد أجهزة NAS مرتبطة عبر OpenVPN.":"بانتظار بيانات أجهزة NAS."}</p>:
      <ul className="grid gap-3 sm:grid-cols-2">{tunnels.map(tunnel=><li key={tunnel.nasId+":"+tunnel.gatewayId}>
       <ProjectInfoCard tone={tunnelLabels[tunnel.state].tone} className="min-w-0 space-y-3">
        <div className="flex flex-wrap items-center justify-between gap-2"><strong className="break-words">{tunnel.name}</strong><span className="text-xs">{tunnel.state==="disconnected"?"غير متصل":tunnelLabels[tunnel.state].label}</span></div>

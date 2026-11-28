@@ -56,7 +56,8 @@ export async function listMasterNetworks(req:AuthenticatedRequest,res:Response){
  if(id!==undefined&&(typeof id!=='string'||!/^\d+$/.test(id)||!Number.isSafeInteger(Number(id))||Number(id)<1))return res.status(400).json({message:'معرّف الشبكة غير صالح.'});
  try{
   const [items]=await db.query(`SELECT t.id,t.name,t.slug,t.status,t.license_number licenseNumber,c.full_name ownerName,
-   e.id environmentId,e.status environmentStatus,e.system_url systemUrl,
+   e.id environmentId,e.status environmentStatus,e.system_url systemUrl,dt.name_ar hostingName,
+   j.status provisioningStatus,j.current_step provisioningStep,j.error_code provisioningError,
    d.db_name databaseName,ds.id databaseServerId,ds.name databaseServerName,
    s.id subscriptionId,s.status subscriptionStatus,s.starts_at startsAt,s.expires_at expiresAt,
    ${id!==undefined?`s.plan_limits_snapshot planLimitsSnapshot,
@@ -65,15 +66,17 @@ export async function listMasterNetworks(req:AuthenticatedRequest,res:Response){
    upgrade.setting_value upgradeRequestSnapshot,renewal.setting_value renewalRequestSnapshot,p.setting_value metricsSnapshot,h.reported_at reportedAt,h.last_seen_at lastSeenAt,h.online_users_count onlineUsers,
    h.active_sessions_count activeSessions,h.database_status databaseStatus,h.radius_status radiusStatus
    FROM tenants t LEFT JOIN customers c ON c.id=t.customer_id
-   LEFT JOIN tenant_environments e ON e.id=(SELECT MAX(e2.id) FROM tenant_environments e2 WHERE e2.tenant_id=t.id AND e2.archived_at IS NULL AND e2.ready_at IS NOT NULL)
+   LEFT JOIN tenant_environments e ON e.id=(SELECT MAX(e2.id) FROM tenant_environments e2 WHERE e2.tenant_id=t.id AND e2.archived_at IS NULL )
+   LEFT JOIN deployment_types dt ON dt.id=e.deployment_type_id
+   LEFT JOIN environment_provisioning_jobs j ON j.id=(SELECT MAX(j2.id) FROM environment_provisioning_jobs j2 WHERE j2.environment_id=e.id)
    LEFT JOIN tenant_databases d ON d.id=e.tenant_database_id AND d.tenant_id=t.id
    LEFT JOIN database_servers ds ON ds.id=d.database_server_id
-   LEFT JOIN subscriptions s ON s.id=(SELECT MAX(s2.id) FROM subscriptions s2 WHERE s2.tenant_id=t.id AND s2.starts_at IS NOT NULL)
+   LEFT JOIN subscriptions s ON s.id=(SELECT s2.id FROM subscriptions s2 WHERE s2.tenant_id=t.id ORDER BY (s2.starts_at IS NOT NULL) DESC,s2.id DESC LIMIT 1)
    LEFT JOIN tenant_environment_status h ON h.environment_id=e.id
    LEFT JOIN platform_settings p ON p.setting_group=\'master_network_metrics\' AND p.setting_key=CONCAT(\'tenant_\',t.id)
    LEFT JOIN platform_settings renewal ON renewal.setting_group='subscription_renewal_requests' AND renewal.setting_key=CONCAT('tenant_',t.id)
    LEFT JOIN platform_settings upgrade ON upgrade.setting_group='subscription_upgrade_requests' AND upgrade.setting_key=CONCAT('tenant_',t.id)
-   WHERE t.archived_at IS NULL AND e.id IS NOT NULL ${id!==undefined?'AND t.id=?':''} ORDER BY t.id DESC`,id!==undefined?[Number(id)]:[]);
+   WHERE t.archived_at IS NULL ${id!==undefined?'AND t.id=?':''} ORDER BY t.id DESC`,id!==undefined?[Number(id)]:[]);
   const [reminderSettings,tunnels,phpMyAdminUrl]=await Promise.all([
    readSubscriptionReminderSettings(),
    readMasterNetworkTunnels((items as any[]).map(item=>Number(item.environmentId)),id!==undefined),
