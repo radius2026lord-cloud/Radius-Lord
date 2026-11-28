@@ -277,6 +277,9 @@ async function managedSshExec(serverId:number,command:string,input?:string){
   });
  }finally{client.destroy();}
 }
+export async function readSshBootId(serverId:number){
+ return (await managedSshExec(serverId,'cat /proc/sys/kernel/random/boot_id')).trim();
+}
 export async function readSshSource(serverId:number){const value=(await managedSshExec(serverId,'printf "%s" "$SSH_CONNECTION"')).trim().split(/\s+/)[0];if(isIP(value)!==4)throw new Error('RADIUS_BACKEND_SOURCE_REQUIRED');return value;}
 // Internal generated operations only; no route accepts arbitrary script/command input.
 export async function runManagedRadiusScript(serverId:number,script:string){return managedSshExec(serverId,'sudo -n python3 -',script);}

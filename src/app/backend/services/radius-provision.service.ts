@@ -18,8 +18,8 @@ const quote=(value:string)=>'"'+value.replace(/\\/g,'\\\\').replace(/\"/g,'\\"')
 export async function applyRadiusDatabase(options:{sshServerId:number;radiusHost:string;databaseHost:string;databasePort:number;databaseName:string;username:string;password:string;authPort:number;accountingPort:number;name:string;secret:string;clients?:Array<{name:string;address:string;secret:string}>}){
  if(!/^rl_(?:test_[0-9]+|env_[0-9]+)$/.test(options.name))error('RADIUS_RESOURCE_NAME');
  const [ssh]:any=await db.query('SELECT host FROM server_ssh_connections WHERE database_server_id=?',[options.sshServerId]);
- await assertRadiusSshHost(options.radiusHost,ssh[0]?.host);
- const source=await readSshSource(options.sshServerId);
+ await assertRadiusSshHost(options.radiusHost,ssh[0]?.host,options.sshServerId);
+ const source=options.radiusHost==='127.0.0.1'?'127.0.0.1':await readSshSource(options.sshServerId);
  const name=options.name;
  const expirationModule=name.startsWith('rl_env_')?`expiration ${name}_expiration {\n}\n`:'';
  const sqlModuleConfig=`# Radius Lord managed ${name}\nsql ${name} {\n dialect = "mysql"\n driver = "rlm_sql_mysql"\n server = ${quote(options.databaseHost)}\n port = ${options.databasePort}\n login = ${quote(options.username)}\n password = ${quote(options.password)}\n radius_db = ${quote(options.databaseName)}\n acct_table1 = "radacct"\n acct_table2 = "radacct"\n postauth_table = "radpostauth"\n authcheck_table = "radcheck"\n authreply_table = "radreply"\n groupcheck_table = "radgroupcheck"\n groupreply_table = "radgroupreply"\n usergroup_table = "radusergroup"\n client_table = "nas"\n read_clients = no\n group_attribute = "${name}-SQL-Group"\n pool {\n start = 0\n min = 0\n max = 4\n spare = 1\n uses = 0\n lifetime = 0\n idle_timeout = 60\n }\n $INCLUDE \${modconfdir}/sql/main/mysql/queries.conf\n}\n${expirationModule}`;

@@ -1,7 +1,8 @@
 import {db} from '../config/db';
 import {lookup} from 'dns/promises';
 import {isIP} from 'net';
-import {runManagedRadiusScript} from './ssh-terminal.service';
+import {readFile} from 'fs/promises';
+import {readSshBootId,runManagedRadiusScript} from './ssh-terminal.service';
 import {assertNasResourceScope} from './nas-resource-scope.service';
 const loopback=(host:string)=>host.split('.')[0]==='127';
 const usable=(host:string)=>isIP(host)===4&&!loopback(host)&&Number(host.split('.')[0])>0&&Number(host.split('.')[0])<224&&!host.startsWith('169.254.');
@@ -9,8 +10,14 @@ export function radiusNasAddress(value:unknown){
  if(typeof value!=='string'||!usable(value.trim()))throw new Error('NAS_RADIUS_ADDRESS_INVALID');
  return value.trim();
 }
-export async function assertRadiusSshHost(radiusHost:string,sshHost:string){
+export async function assertRadiusSshHost(radiusHost:string,sshHost:string,serverId:number){
  if(!radiusHost||!sshHost)throw new Error('RADIUS_SSH_REQUIRED');
+ if(radiusHost==='127.0.0.1'){
+  const [local,remote]=await Promise.all([readFile('/proc/sys/kernel/random/boot_id','utf8'),readSshBootId(serverId)]);
+  const bootId=local.trim();
+  if(!/^[a-f0-9-]{36}$/.test(bootId)||bootId!==remote)throw new Error('RADIUS_SSH_HOST_MISMATCH');
+  return;
+ }
  const [radius,ssh]=await Promise.all([lookup(radiusHost,{all:true}),lookup(sshHost,{all:true})]);
  if(!radius.some(address=>ssh.some(saved=>saved.address===address.address)))throw new Error('RADIUS_SSH_HOST_MISMATCH');
 }
@@ -18,9 +25,9 @@ export async function assertRadiusSshHost(radiusHost:string,sshHost:string){
 export async function radiusNasSshServer(host:string,configuredId?:number){
  const [rows]:any=configuredId?await db.query('SELECT database_server_id,host FROM server_ssh_connections WHERE database_server_id=?',[configuredId]):await db.query('SELECT c.database_server_id,c.host FROM server_ssh_connections c JOIN database_servers s ON s.id=c.database_server_id WHERE c.host=? AND s.archived_at IS NULL',[host]);
  if(rows.length!==1||!Number.isSafeInteger(Number(rows[0].database_server_id)))throw new Error('RADIUS_SSH_REQUIRED');
- const [requested,ssh]=await Promise.all([lookup(host,{family:4,all:true}),lookup(String(rows[0].host),{family:4,all:true})]);
- if(!requested.some(address=>ssh.some(saved=>saved.address===address.address)))throw new Error('RADIUS_SSH_HOST_MISMATCH');
- return Number(rows[0].database_server_id);
+ const serverId=Number(rows[0].database_server_id);
+ await assertRadiusSshHost(host,String(rows[0].host),serverId);
+ return serverId;
 }
 export async function readRadiusNasAddresses(serverId:number):Promise<Array<{address:string;interface:string}>>{
  if(!Number.isSafeInteger(serverId)||serverId<1)throw new Error('RADIUS_SSH_REQUIRED');
