@@ -27,7 +27,7 @@ function matchesGateway(item:NetworkRow,filter:string){
  const id=Number(affected?filter.slice(9):filter);
  return Boolean(item.ovpn?.gateways?.some(gateway=>gateway.id===id&&(!affected||gatewayAffected(gateway))));
 }
-type NetworkHealth={database?:{state:string};id:number;environmentId:number;state:string;reason:string|null;checkedAt:string|null;connectionMode:string;nasCount:number|null;nasInventory:Array<{id:number;name:string;enabled:boolean;configured?:boolean;authenticatedAt?:string|null;accountedAt?:string|null}>;api:{connected:number;devices:Array<{id:number;state:string;lastSuccessAt?:string|null}>};ovpn:{connected:number;state:string;tunnels?:Array<{nasId:number;state:string;lastSeenAt?:string|null}>}};
+type NetworkHealth={queued?:boolean;database?:{state:string;reason?:string|null};id:number;environmentId:number;state:string;reason:string|null;checkedAt:string|null;connectionMode:string;nasCount:number|null;nasInventory:Array<{id:number;name:string;enabled:boolean;configured?:boolean;authenticatedAt?:string|null;accountedAt?:string|null}>;api:{usable?:boolean;state?:string;connected:number;devices:Array<{id:number;state:string;port?:number|null;code?:string|null;checkedAt?:string|null;lastSuccessAt?:string|null}>};ovpn:{connected:number;state:string;tunnels?:Array<{nasId:number;state:string;lastSeenAt?:string|null}>}};
 type NetworkRow={hostingName?:string|null;provisioningStatus?:string|null;provisioningStep?:string|null;provisioningError?:string|null;phpMyAdminUrl?:string|null;ovpn?:{gateways?:GatewayHealth[];state:TunnelState;total:number;connected:number;disconnected:number;readAt:string|null;history?:ConnectionEvent[];tunnels?:Tunnel[]};systemUrl?:string|null;planLimits?:{pppoe:number;nas:number}|null;upgradeRequest?:{requestedAt:string;requestedPppoeLimit:number|null;requestedNasLimit:number|null;includeRenewal:boolean}|null;renewalRequest?:{status:string;requestedAt:string;subscriptionId:number;expiresAt:string}|null;planName:string|null;startsAt:string|null;metrics:Metrics|null;metricsReadAt:string|null;metricsStatus:string;metricsStale:boolean;id:number;name:string;slug:string;status:string;licenseNumber:string;ownerName:string;environmentId:number|null;environmentStatus:string|null;databaseName:string|null;databaseServerName:string|null;subscriptionStatus:string|null;expiresAt:string|null;reportedAt:string|null;lastSeenAt:string|null;onlineUsers:number|null;activeSessions:number|null;databaseStatus:string|null;radiusStatus:string|null};
 const labels:Record<string,string>={ready:"جاهزة",provisioning:"جارٍ التجهيز",pending:"بانتظار التجهيز",failed:"تحتاج معالجة",active:"نشط",disabled:"غير مفعّل",expired:"منتهي",healthy:"سليم",unknown:"غير معروف"};
 const label=(value:string|null)=>value?labels[value]||"غير محدد":"غير متاح";
@@ -71,6 +71,48 @@ function connectionState(item:NetworkRow,health?:NetworkHealth){
  return health?.state==="healthy"?"healthy":"unknown";
 }
 const healthLabels:Record<string,string>={setup_failed:"تعثّر التجهيز",setup:"قيد التجهيز",empty:"لا توجد أجهزة NAS",partial:"اتصال جزئي",disconnected:"منقطعة",attention:"تحتاج متابعة",radius_pending:"بانتظار تحقق RADIUS",healthy:"اتصال سليم",stale:"قراءة قديمة",unknown:"حالة الاتصال غير مؤكدة"};
+
+const issueOptions=[
+ {value:"setup_failed",label:"تعثّر التجهيز"},
+ {value:"database",label:"قاعدة البيانات"},
+ {value:"tunnel",label:"انقطاع OVPN"},
+ {value:"api",label:"تعذّر API"},
+ {value:"radius_pending",label:"بانتظار تحقق RADIUS"},
+ {value:"stale",label:"قراءات قديمة"},
+ {value:"unknown",label:"قراءات غير مؤكدة"},
+];
+function networkIssues(item:NetworkRow,health?:NetworkHealth){
+ const state=connectionState(item,health);
+ if(state==="setup_failed")return [{kind:state,reason:item.provisioningError||healthLabels[state],severity:4}];
+ if(item.environmentStatus!=="ready"||state==="empty")return [];
+ const issues:Array<{kind:string;reason:string;severity:number;affected?:number}>=[];
+ if(health?.database?.state==="failed")issues.push({kind:"database",reason:health.database.reason||"تعذّر الوصول إلى قاعدة البيانات",severity:4});
+ if(state==="disconnected"||state==="partial"||health?.ovpn.state==="failed"){
+  const affected=item.ovpn?.disconnected||health?.ovpn.tunnels?.filter(t=>t.state==="disconnected").length;
+  issues.push({kind:"tunnel",reason:"انقطاع OpenVPN",severity:state==="disconnected"?4:3,affected});
+ }
+ if(health?.api.state==="failed")issues.push({kind:"api",reason:"تعذّر الاتصال عبر API",severity:3,affected:health.api.devices.filter(d=>d.state==="failed").length});
+ if(state==="stale"||item.ovpn?.state==="stale")issues.push({kind:"stale",reason:"قراءات الاتصال قديمة",severity:2});
+ if(state==="radius_pending"){
+  const pending=health?.nasInventory.filter(n=>n.enabled&&(!n.configured||!n.authenticatedAt||!n.accountedAt))??[];
+  issues.push({kind:state,reason:pending.some(n=>n.configured===false)?"تجهيز RADIUS غير مكتمل":healthLabels[state],severity:1,affected:pending.length});
+ }
+ if(!issues.length&&(state==="unknown"||state==="attention"))issues.push({kind:"unknown",reason:health?.reason||healthLabels[state],severity:1});
+ return issues.sort((a,b)=>b.severity-a.severity);
+}
+
+const apiFailureLabels:Record<string,string>={
+ NAS_API_TCP_REFUSED:"رفض الاتصال",
+ NAS_API_TCP_TIMEOUT:"انتهت مهلة الاتصال",
+ NAS_API_ROUTE_UNAVAILABLE:"مسار الاتصال غير متاح",
+};
+function describeNasApi(api:NetworkHealth["api"]["devices"][number]|undefined,usable:boolean){
+ const port=api?.port? ` · TCP/${api.port}`:"";
+ if(!usable)return "بانتظار قراءة حديثة"+port;
+ if(api?.state==="failed")return (apiFailureLabels[api.code??""]||"تعذّر الاتصال")+port;
+ if(api?.state==="ok")return "متاح"+port;
+ return (api?.state==="stale"?"قراءة قديمة":"غير مؤكد")+port;
+}
 
 function ConnectionRing({label,percent,tone,className=""}:{label:string;percent:number|null;tone:string;className?:string}){
  const color=tone.includes("rose")?"danger":tone.includes("amber")?"warning":tone.includes("emerald")?"success":tone.includes("violet")?"pending":"info";
@@ -241,12 +283,19 @@ export default function MasterNetworks({networkId}:{networkId?:number}){
  &&(validityFilter==="all"||expiryState(item,reminderDays,now)===validityFilter)
  &&(serverFilter==="all"||item.databaseServerName===serverFilter)
  &&(readingFilter==="all"||(readingFilter==="fresh"?item.metricsStatus==="ok"&&!item.metricsStale:readingFilter==="failed"?item.metricsStatus==="unavailable":item.metricsStale))
- &&(connectionFilter==="all"||connectionState(item,health[item.environmentId??0])===connectionFilter)
+ &&(connectionFilter==="all"||(connectionFilter.startsWith("issue:")
+   ?networkIssues(item,health[item.environmentId??0]).some(issue=>issue.kind===connectionFilter.slice(6))
+   :connectionState(item,health[item.environmentId??0])===connectionFilter))
  &&(linkMode==="all"||health[item.environmentId??0]?.connectionMode===linkMode)
  &&(setupFilter==="all"||(setupFilter==="failed"?connectionState(item,health[item.environmentId??0])==="setup_failed":setupFilter==="ready"?item.environmentStatus==="ready":connectionState(item,health[item.environmentId??0])==="setup"))
  &&matchesNetworkQuery(item,query);
  const baseItems=useMemo(()=>items.filter(matchesFilters),[items,query,subscriptionFilter,readingFilter,serverFilter,validityFilter,requestFilter,tunnelFilter,gatewayFilter,reminderDays,now,health,connectionFilter,linkMode,setupFilter]);
- const filtered=useMemo(()=>baseItems.filter(item=>filter==="all"||(filter==="follow-up"?["setup_failed","disconnected","partial","attention","radius_pending","stale","unknown"].includes(connectionState(item,health[item.environmentId??0])):operationalState(item,reminderDays,now)===filter)).sort((a,b)=>{
+ const filtered=useMemo(()=>baseItems.filter(item=>filter==="all"||(filter==="follow-up"?networkIssues(item,health[item.environmentId??0]).length>0:operationalState(item,reminderDays,now)===filter)).sort((a,b)=>{
+ if(filter==="follow-up"){
+  const severity=(item:NetworkRow)=>networkIssues(item,health[item.environmentId??0])[0]?.severity??0;
+  const priority=severity(b)-severity(a);
+  if(priority)return priority;
+ }
  if(sort==="expiry"){
  const left=a.expiresAt?Date.parse(a.expiresAt):NaN,right=b.expiresAt?Date.parse(b.expiresAt):NaN;
  if(!Number.isFinite(left)||!Number.isFinite(right))return Number.isFinite(left)?-1:Number.isFinite(right)?1:a.id-b.id;
@@ -365,12 +414,12 @@ export default function MasterNetworks({networkId}:{networkId?:number}){
   ]}/>
  </ProjectFilterGroup>
  <ProjectFilterGroup icon={Database} title="خادم قاعدة البيانات" tone="server"><ProjectDropdown compact bareOptionIcons searchable value={serverFilter} onChange={setServerFilter} options={serverOptions}/></ProjectFilterGroup>
- <ProjectFilterGroup icon={Activity} title="صحة الاتصال" tone="connection"><ProjectDropdown compact value={connectionFilter} onChange={setConnectionFilter} options={[{value:"all",label:"كل الحالات"},...Object.entries(healthLabels).map(([value,label])=>({value,label}))]}/></ProjectFilterGroup>
+ <ProjectFilterGroup icon={Activity} title="صحة الاتصال" tone="connection"><ProjectDropdown compact value={connectionFilter} onChange={setConnectionFilter} options={[{value:"all",label:"كل الحالات"},...Object.entries(healthLabels).map(([value,label])=>({value,label})),...issueOptions.map(({value,label})=>({value:"issue:"+value,label:"سبب المتابعة · "+label}))]}/></ProjectFilterGroup>
  <ProjectFilterGroup icon={Server} title="حالة البيئة" tone="server"><ProjectDropdown compact value={setupFilter} onChange={setSetupFilter} options={[{value:"all",label:"كل البيئات"},{value:"ready",label:"جاهزة"},{value:"setup",label:"قيد التجهيز"},{value:"failed",label:"متعثرّة"}]}/></ProjectFilterGroup>
  <ProjectFilterGroup icon={Router} title="طريقة الربط" tone="connection"><ProjectDropdown compact value={linkMode} onChange={setLinkMode} options={[{value:"all",label:"كل الطرق"},{value:"ovpn",label:"OpenVPN"},{value:"direct",label:"ربط مباشر"}]}/></ProjectFilterGroup>
  {(activeFilters>0||query||filter!=="all")&&<ProjectButton variant="ghost" onClick={()=>{setSubscriptionFilter("all");setReadingFilter("all");setServerFilter("all");setValidityFilter("all");setRequestFilter("all");setTunnelFilter("all");setGatewayFilter("all");setConnectionFilter("all");setSetupFilter("all");setLinkMode("all");setQuery("");setFilter("all");}}>مسح التصفية</ProjectButton>}
  </div>}
- <div className="flex flex-wrap gap-2"><ProjectButton variant="secondary" aria-pressed={filter==="follow-up"} onClick={()=>setFilter(filter==="follow-up"?"all":"follow-up")}>تحتاج متابعة</ProjectButton><ProjectButton variant="secondary" aria-pressed={connectionFilter==="setup"} onClick={()=>setConnectionFilter(connectionFilter==="setup"?"all":"setup")}>قيد التجهيز</ProjectButton><ProjectButton variant="secondary" aria-pressed={connectionFilter==="empty"} onClick={()=>setConnectionFilter(connectionFilter==="empty"?"all":"empty")}>لا توجد أجهزة NAS</ProjectButton></div>
+ <div className="flex flex-wrap gap-2"><ProjectButton variant="secondary" aria-pressed={filter==="follow-up"} onClick={()=>setFilter(filter==="follow-up"?"all":"follow-up")}>تحتاج انتباهًا</ProjectButton><ProjectButton variant="secondary" aria-pressed={connectionFilter==="setup"} onClick={()=>setConnectionFilter(connectionFilter==="setup"?"all":"setup")}>قيد التجهيز</ProjectButton><ProjectButton variant="secondary" aria-pressed={connectionFilter==="empty"} onClick={()=>setConnectionFilter(connectionFilter==="empty"?"all":"empty")}>لا توجد أجهزة NAS</ProjectButton></div>
  <div role="group" aria-label="تصفية حسب حالة الشبكة" className="grid items-stretch gap-4 min-[480px]:grid-cols-2 md:grid-cols-3 xl:grid-cols-5">
  {states.map(({value,title,Icon,tone,ink})=>{const count=value==="all"?baseItems.length:baseItems.filter(item=>operationalState(item,reminderDays,now)===value).length,percent=baseItems.length?Math.round(count/baseItems.length*100):0;
  return <ProjectButton key={value} variant="secondary" aria-pressed={filter===value} onClick={()=>setFilter(current=>current===value?"all":value)} className="group !h-auto !min-h-0 !w-full !justify-start !rounded-[18px] !border-0 !bg-transparent !p-0 !shadow-none">
@@ -390,6 +439,7 @@ export default function MasterNetworks({networkId}:{networkId?:number}){
  {hasLoaded&&error&&<ProjectInfoCard tone="warning" role="status">تعذر تحديث القائمة. تُعرض آخر بيانات متاحة.</ProjectInfoCard>}
  {loading?<CollectionState loading>جارٍ تحميل الشبكات…</CollectionState>:error&&!hasLoaded?<CollectionState><p role="alert">{error}</p><ProjectButton onClick={()=>setRevision(value=>value+1)}>إعادة المحاولة</ProjectButton></CollectionState>:!filtered.length?<CollectionState>لا توجد شبكات مطابقة.</CollectionState>:<CollectionGrid className={view==="row"?"!grid-cols-1":""}>{visible.map(item=>{
   const reading=health[item.environmentId??0],state=connectionState(item,reading);
+  const issue=networkIssues(item,reading)[0];
   const connected=reading?.connectionMode==="direct"?reading.api.connected:reading?.ovpn.connected;
   const count=reading?.nasCount??0;
   const measured=count>0&&connected!=null&&!["unknown","stale","setup","setup_failed"].includes(state);
@@ -397,12 +447,12 @@ export default function MasterNetworks({networkId}:{networkId?:number}){
   const StatusIcon=state==="healthy"?CheckCircle2:state==="disconnected"?WifiOff:Activity;
   return <CollectionCard key={item.id} hostingerStyle selectionMode={selectionMode} selected={selection.has(item.id)} onToggle={()=>toggle(item.id)} onOpen={()=>openNetwork(item.id)}>
    <button type="button" onClick={event=>{event.stopPropagation();if(selectionMode)toggle(item.id);else openNetwork(item.id);}} aria-label={`عرض بيانات ${item.name}`} className={`w-full items-center gap-3 rounded-xl text-right ${view==="row"?"grid sm:grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)_minmax(0,1fr)_auto]":"grid grid-cols-[minmax(0,1fr)_auto]"}`}>
-    <span className="flex min-w-0 items-center gap-2"><ProjectCardIcon icon={Network}/><span className="min-w-0"><strong className="block break-words text-sm">{item.name}</strong><small className="block break-words text-slate-500 dark:text-slate-400">{item.ownerName||"مالك غير محدد"} · <bdi>#{item.id}</bdi></small></span></span>
+    <span className="flex min-w-0 items-center gap-2"><ProjectCardIcon icon={Network}/><span className="min-w-0"><strong className="block break-words text-sm">{item.name}</strong><small className="block break-words text-slate-500 dark:text-slate-400">{item.ownerName||"مالك غير محدد"} · <bdi>{item.environmentId!=null?`ENV-${item.environmentId}`:`#${item.id}`}</bdi></small></span></span>
     <span className="flex items-center gap-1.5 text-xs"><StatusIcon className={`size-4 shrink-0 ${state==="healthy"?"text-emerald-600":"text-amber-600"}`}/>{healthLabels[state]}</span>
     <span className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs"><span className="inline-flex items-center gap-1"><CalendarClock className="size-4 text-blue-500"/>{subscriptionLabels[expiry]}</span>{count>0&&<span className="inline-flex items-center gap-1"><Router className="size-4 text-violet-500"/><bdi>{measured?connected:"—"}/{count}</bdi> NAS</span>}</span>
     <span className="flex justify-end"><Eye className="size-4 text-blue-600 dark:text-blue-300"/></span>
    </button>
-   {(reading?.checkedAt||reading?.reason||item.provisioningError)&&<p className="mt-2 break-words border-t border-slate-100 pt-2 text-xs text-slate-500 dark:border-white/10 dark:text-slate-300">{item.provisioningError||reading?.reason||`آخر فحص · ${date(reading?.checkedAt??null)}`}</p>}
+   {(issue||reading?.checkedAt)&&<div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 border-t border-slate-100 pt-2 text-xs dark:border-white/10">{issue&&<span className="break-words text-amber-700 dark:text-amber-300">{issue.reason}{issue.affected? ` · ${issue.affected}${count>0?` من ${count}`:""} NAS`:""}</span>}{reading?.checkedAt&&<span className="text-slate-500 dark:text-slate-300">آخر فحص · {date(reading.checkedAt)}</span>}</div>}
   </CollectionCard>;
  })}</CollectionGrid>}
  <div className="flex items-center justify-between"><ProjectButton variant="secondary" disabled={currentPage===1} onClick={()=>setPage(currentPage-1)}>السابق</ProjectButton><span className="text-xs">{currentPage} / {pageCount}</span><ProjectButton variant="secondary" disabled={currentPage===pageCount} onClick={()=>setPage(currentPage+1)}>التالي</ProjectButton></div>
@@ -470,6 +520,8 @@ function NetworkDetails({item,health,days,now,error,refreshing,onRefresh}:{item:
    const payload=await response.json();
    if(!response.ok)throw Error(payload.message||"تعذر طلب التشخيص.");
    setNotice({message:payload.message,error:"",warning:""});
+   onRefresh();
+   document.getElementById("network-ovpn")?.scrollIntoView({block:"start"});
   }catch(error){setNotice({message:"",error:error instanceof Error?error.message:"تعذر طلب التشخيص.",warning:""});}
   finally{setDiagnosing(false);}
  }
@@ -626,6 +678,7 @@ function NetworkDetails({item,health,days,now,error,refreshing,onRefresh}:{item:
   <section id="network-ovpn" className="scroll-mt-4">
    <ProjectInfoCard className="space-y-3">
     <div className="flex flex-wrap items-center justify-between gap-2"><h2 className="flex items-center gap-2 font-semibold"><ProjectCardIcon icon={Router}/>تشخيص اتصال أجهزة NAS</h2><span className="text-xs text-slate-500 dark:text-slate-400">سجل مرئي لآخر 24 ساعة</span></div>
+    {health?.queued&&<p role="status" className="text-xs">طلب الفحص قيد الانتظار · النتائج المعروضة من آخر قراءة.</p>}
     <div className="flex flex-wrap gap-3 text-[11px]"><span className="text-emerald-700 dark:text-emerald-300">● متصل</span><span className="text-rose-700 dark:text-rose-300">● منقطع</span><span className="text-slate-500 dark:text-slate-400">● غير مؤكد أو لم يُرصد</span></div>
     {item.environmentId!=null&&tunnels.length>0&&<div className="flex flex-wrap items-center gap-2 text-xs">
      <span>تسميات RADIUS للتجهيز الجديد</span>
@@ -633,12 +686,26 @@ function NetworkDetails({item,health,days,now,error,refreshing,onRefresh}:{item:
     </div>}
     {health?.nasInventory.length? <ul className="grid gap-3 sm:grid-cols-2">{health.nasInventory.map(nas=>{
      const api=health.api.devices.find(device=>device.id===nas.id),tunnel=health.ovpn.tunnels?.find(device=>device.nasId===nas.id);
-     const link=health.connectionMode==="direct"?api?.state==="ok":tunnel?.state==="connected";
-     const diagnostic=health.state==="stale"?"قراءة قديمة":!nas.enabled?"متوقف":nas.configured===false?"التجهيز غير مكتمل":link?nas.authenticatedAt&&nas.accountedAt?"تم التحقق من RADIUS":"متصل · بانتظار تحقق RADIUS":tunnel?.state==="disconnected"?"النفق منقطع":"بانتظار الاتصال";
-     return <li key={nas.id} className="rounded-xl border border-slate-200 p-3 text-xs dark:border-white/10">
-      <strong>{nas.name}</strong><p className="mt-1">{diagnostic}</p>
-      <dl className="mt-2 grid gap-2 sm:grid-cols-2"><div><dt>آخر اتصال</dt><dd>{date((health.connectionMode==="direct"?api?.lastSuccessAt:tunnel?.lastSeenAt)??null)}</dd></div><div><dt>API</dt><dd>{api?.state==="ok"?"متاح":api?.state==="failed"?"متعذر":"غير مؤكد"}</dd></div><div><dt>المصادقة</dt><dd>{date(nas.authenticatedAt??null)}</dd></div><div><dt>المحاسبة</dt><dd>{date(nas.accountedAt??null)}</dd></div></dl>
-     </li>;
+     const usable=health.database?.state==="ok"&&health.api.usable!==false;
+     const link=health.connectionMode==="direct"?usable&&api?.state==="ok":tunnel?.state==="connected";
+     const apiResult=nas.enabled?describeNasApi(api,usable):"الجهاز متوقف";
+     const diagnostic=!nas.enabled?"متوقف":!usable?"بانتظار قراءة حديثة":nas.configured===false?"التجهيز غير مكتمل":link?nas.authenticatedAt&&nas.accountedAt?"رُصدت مصادقة ومحاسبة RADIUS":"متصل · بانتظار تحقق RADIUS":tunnel?.state==="disconnected"?"النفق منقطع":"بانتظار الاتصال";
+     const action=!nas.enabled?null:!usable?"أعد الفحص للحصول على قراءة حديثة.":tunnel?.state==="disconnected"?"راجع جلسة OpenVPN على بوابة CHR.":api?.state==="failed"?"تحقق من منفذ API المعتمد وتفعيل الخدمة على الجهاز.":nas.configured===false?"راجع سكربت الربط وتطبيقه على الجهاز.":link&&(!nas.authenticatedAt||!nas.accountedAt)?"اختبر اتصال PPPoE وتحقق من وصول المصادقة والمحاسبة.":null;
+     const checks=[
+      ["الربط",health.connectionMode==="direct"?"مباشر":tunnelLabels[tunnel?.state as TunnelState]?.label??"بانتظار تحقق"],
+      ["آخر اتصال",date((health.connectionMode==="direct"?api?.lastSuccessAt:tunnel?.lastSeenAt)??null)],
+      ["API",apiResult],
+      ["آخر فحص API",date(api?.checkedAt??null)],
+      ["آخر مصادقة ناجحة",date(nas.authenticatedAt??null)],
+      ["آخر محاسبة مرصودة",date(nas.accountedAt??null)],
+      ["قاعدة البيانات",[item.databaseName,health.database?.state==="ok"?"متاحة":health.database?.reason||"بانتظار تحقق"].filter(Boolean).join(" · ")],
+     ];
+     return <li key={nas.id}><ProjectInfoCard className="min-w-0 space-y-3 text-xs">
+      <div className="flex flex-wrap items-center justify-between gap-2"><strong className="break-words">{nas.name}</strong><ProjectButton variant="ghost" onClick={()=>void copy([nas.name,diagnostic,...checks.map(([name,value])=>name+" · "+value),...(action?[action]:[])].join("\n"),"نُسخ تقرير الجهاز.")}><Copy/>نسخ التشخيص</ProjectButton></div>
+      <p>{diagnostic}</p>
+      <dl className="grid gap-2 sm:grid-cols-2">{checks.map(([name,value])=><div key={name} className="min-w-0"><dt className="text-slate-500 dark:text-slate-400">{name}</dt><dd className="break-words"><bdi>{value}</bdi></dd></div>)}</dl>
+      {action&&<p className="border-t border-slate-200 pt-2 dark:border-white/10">{action}</p>}
+     </ProjectInfoCard></li>;
     })}</ul>:null}
     {!tunnels.length?<p className="text-sm">{health?.connectionMode==="direct"?"طريقة الربط: مباشر":ovpn?.state==="unlinked"?"لا توجد أجهزة NAS مرتبطة عبر OpenVPN.":"بانتظار بيانات أجهزة NAS."}</p>:
      <ul className="grid gap-3 sm:grid-cols-2">{tunnels.map(tunnel=><li key={tunnel.nasId+":"+tunnel.gatewayId}>
@@ -664,6 +731,7 @@ function NetworkDetails({item,health,days,now,error,refreshing,onRefresh}:{item:
      <div><h2 className="flex items-center gap-2 font-semibold"><ProjectCardIcon icon={History} tone="connections"/>سجل انقطاع الاتصال وعودته</h2><p className="mt-1 text-xs text-slate-500 dark:text-slate-400">توقيت اكتشاف الحالة حسب الفحص الدوري. المدد تقريبية، ويبدأ السجل من تفعيل المراقبة.</p></div>
      <ProjectDropdown compact value={historyNas} onChange={value=>{setHistoryNas(value);setHistoryLimit(20);}} options={[{value:"all",label:"كل أجهزة NAS"},...tunnels.map(tunnel=>({value:String(tunnel.tunnelId),label:tunnel.name,icon:Router}))]}/>
     </div>
+    {health?.queued&&<p role="status" className="text-xs">طلب الفحص قيد الانتظار · النتائج المعروضة من آخر قراءة.</p>}
     <div className="flex flex-wrap gap-3 text-[11px]"><span className="text-emerald-700 dark:text-emerald-300">● متصل</span><span className="text-rose-700 dark:text-rose-300">● منقطع</span><span className="text-slate-500 dark:text-slate-400">● غير مؤكد أو لم يُرصد</span></div>
     {!filteredHistory.length?<p className="rounded-xl bg-slate-50 p-4 text-sm dark:bg-white/[.03]">بانتظار أول رصد لحالة الاتصال.</p>:
      <ol className="divide-y divide-slate-200 dark:divide-white/10">{filteredHistory.slice(0,historyLimit).map(event=>{

@@ -10,7 +10,7 @@ const intervalMs=5*60000,staleMs=7*60000;
 const parse=(value:any)=>{try{return typeof value==='string'?JSON.parse(value):value;}catch{return null;}};
 const fresh=(value:unknown,ttl:number,now=Date.now())=>typeof value==='string'&&Number.isFinite(Date.parse(value))&&now-Date.parse(value)>=-5000&&now-Date.parse(value)<=ttl;
 type SignalState='ok'|'failed'|'unknown'|'stale'|'pending'|'not_applicable';
-type ApiDevice={id:number;name:string;state:SignalState;checkedAt:string|null;lastSuccessAt:string|null;code:string|null};
+type ApiDevice={port?:number|null;id:number;name:string;state:SignalState;checkedAt:string|null;lastSuccessAt:string|null;code:string|null};
 type Snapshot={tenantId:number;environmentId:number;checkedAt:string;lastSuccessAt:string|null;handledRequestAt:string|null;connectionMode:'ovpn'|'direct'|'unknown';timezone:string;nasInventory:Array<{id:number;name:string;enabled:boolean;configured?:boolean;authenticatedAt?:string|null;accountedAt?:string|null}>;database:{state:SignalState;code:string|null;latencyMs:number|null};apiDevices:ApiDevice[];apiReadOk:boolean};
 function safeCode(error:unknown){const code=(error as {code?:string})?.code||(error as Error)?.message;return /^[A-Z0-9_]{1,80}$/.test(code||'')?code!:'HEALTH_CHECK_UNAVAILABLE';}
 const reasons:Record<string,string>={ECONNREFUSED:'رفض الاتصال بقاعدة البيانات',ETIMEDOUT:'انتهت مهلة الاتصال بقاعدة البيانات',PROTOCOL_SEQUENCE_TIMEOUT:'انتهت مهلة استعلام قاعدة البيانات',ER_ACCESS_DENIED_ERROR:'تعذّر التحقق من بيانات اتصال قاعدة البيانات',ER_BAD_DB_ERROR:'قاعدة البيانات غير متاحة',NETWORK_DATABASE_SCOPE:'اسم قاعدة البيانات لا يطابق الشبكة',NETWORK_CONNECTIONS_BUSY:'الفحص مؤجل لانشغال اتصالات قاعدة البيانات',NETWORK_NOT_AVAILABLE:'إعداد اتصال قاعدة البيانات غير متاح',NAS_SNAPSHOT_SCOPE:'بيانات الربط لا تطابق هوية الشبكة'};
@@ -41,7 +41,7 @@ async function observe(environment:any,previous:Snapshot|null,requestedAt:string
     const [zones]:any=await app.query({sql:'SELECT timezone FROM network_settings WHERE id=1',timeout:3000});
     const zone=String(zones[0]?.timezone||'Asia/Damascus');try{new Intl.DateTimeFormat('en',{timeZone:zone});result.timezone=zone;}catch{}
     const table=result.connectionMode==='direct'?'nas_direct_connections':'nas_ovpn_connections';
-    const [nas]:any=await app.query({sql:`SELECT l.id,l.name,l.is_enabled enabled,ms.is_enabled apiEnabled,
+    const [nas]:any=await app.query({sql:`SELECT l.id,l.name,l.is_enabled enabled,ms.is_enabled apiEnabled,ms.port apiPort,
      JSON_UNQUOTE(JSON_EXTRACT(c.configuration_snapshot,'$.radiusConfigured')) radiusConfigured,
      JSON_UNQUOTE(JSON_EXTRACT(c.configuration_snapshot,'$.radiusLastAcceptAt')) authenticatedAt,
      JSON_EXTRACT(c.configuration_snapshot,'$.tenantId') tenantId,JSON_EXTRACT(c.configuration_snapshot,'$.environmentId') environmentId,
@@ -60,7 +60,7 @@ async function observe(environment:any,previous:Snapshot|null,requestedAt:string
     result.apiDevices=nas.filter((n:any)=>Number(n.enabled)===1&&Number(n.apiEnabled)===1).map((n:any):ApiDevice=>{
      const valid=Number(n.tenantId)===result.tenantId&&Number(n.environmentId)===result.environmentId;
      const state:SignalState=!valid?'unknown':!n.checkedAt?'pending':!fresh(n.checkedAt,6*60000)?'stale':n.ok==='true'?'ok':n.ok==='false'?'failed':'unknown';
-     return {id:Number(n.id),name:String(n.name),state,checkedAt:valid?n.checkedAt??null:null,lastSuccessAt:valid?n.lastSuccessAt||(n.ok==='true'?n.checkedAt:null):null,code:valid?(n.code&&/^[A-Z0-9_]{1,80}$/.test(n.code)?n.code:null):'NAS_SNAPSHOT_SCOPE'};
+     return {id:Number(n.id),name:String(n.name),port:n.apiPort==null?null:Number(n.apiPort),state,checkedAt:valid?n.checkedAt??null:null,lastSuccessAt:valid?n.lastSuccessAt||(n.ok==='true'?n.checkedAt:null):null,code:valid?(n.code&&/^[A-Z0-9_]{1,80}$/.test(n.code)?n.code:null):'NAS_SNAPSHOT_SCOPE'};
     });result.apiReadOk=true;
    }catch(error){result.apiReadOk=false;console.warn('[network-health-readings]',{environmentId:result.environmentId,code:safeCode(error)});}
   });
@@ -90,7 +90,7 @@ export async function listMasterNetworkHealth(){
   const total=devices.length,connected=usable?devices.filter(d=>d.state==='ok').length:0;
   const apiState:SignalState=!snapshot?'pending':expired?'stale':!usable?'unknown':!total?'pending':devices.some(d=>d.state==='failed')?'failed':devices.some(d=>d.state==='stale')?'stale':devices.every(d=>d.state==='ok')?'ok':devices.some(d=>d.state==='unknown')?'unknown':'pending';
   const checked=devices.map(d=>d.checkedAt).filter((v):v is string=>Boolean(v)).sort();
-  const api={state:apiState,total,connected,checkedAt:checked.length===total&&total?checked[0]:null,devices};
+  const api={state:apiState,usable,total,connected,checkedAt:checked.length===total&&total?checked[0]:null,devices};
   const ovpn=describeMasterNetworkTunnels(inventory,Number(row.environmentId),snapshot?.nasInventory.filter(n=>n.enabled),true);
   const mode=snapshot?.connectionMode??'unknown',local=mode==='direct';
   const tunnelState:SignalState=local?'not_applicable':mode==='unknown'?'pending':ovpn.state==='connected'?'ok':ovpn.state==='disconnected'||ovpn.state==='partial'?'failed':ovpn.state==='stale'?'stale':ovpn.state==='unavailable'?'unknown':'pending';
