@@ -27,7 +27,8 @@ function matchesGateway(item:NetworkRow,filter:string){
  const id=Number(affected?filter.slice(9):filter);
  return Boolean(item.ovpn?.gateways?.some(gateway=>gateway.id===id&&(!affected||gatewayAffected(gateway))));
 }
-type NetworkHealth={queued?:boolean;database?:{state:string;reason?:string|null};id:number;environmentId:number;state:string;reason:string|null;checkedAt:string|null;connectionMode:string;nasCount:number|null;nasInventory:Array<{id:number;name:string;enabled:boolean;configured?:boolean;authenticatedAt?:string|null;accountedAt?:string|null}>;api:{usable?:boolean;state?:string;connected:number;devices:Array<{id:number;state:string;port?:number|null;code?:string|null;checkedAt?:string|null;lastSuccessAt?:string|null}>};ovpn:{connected:number;state:string;tunnels?:Array<{nasId:number;state:string;lastSeenAt?:string|null}>}};
+type ApiIncident={nasId:number;name:string;port:number|null;code:string|null;startedAt:string;lastFailureAt:string;recoveredAt:string|null};
+type NetworkHealth={queued?:boolean;database?:{state:string;reason?:string|null};id:number;environmentId:number;state:string;reason:string|null;checkedAt:string|null;connectionMode:string;nasCount:number|null;nasInventory:Array<{id:number;name:string;enabled:boolean;configured?:boolean;authenticatedAt?:string|null;accountedAt?:string|null}>;api:{incidents?:ApiIncident[];usable?:boolean;state?:string;connected:number;devices:Array<{id:number;state:string;port?:number|null;code?:string|null;checkedAt?:string|null;lastSuccessAt?:string|null}>};ovpn:{connected:number;state:string;tunnels?:Array<{nasId:number;state:string;lastSeenAt?:string|null}>}};
 type NetworkRow={hostingName?:string|null;provisioningStatus?:string|null;provisioningStep?:string|null;provisioningError?:string|null;phpMyAdminUrl?:string|null;ovpn?:{gateways?:GatewayHealth[];state:TunnelState;total:number;connected:number;disconnected:number;readAt:string|null;history?:ConnectionEvent[];tunnels?:Tunnel[]};systemUrl?:string|null;planLimits?:{pppoe:number;nas:number}|null;upgradeRequest?:{requestedAt:string;requestedPppoeLimit:number|null;requestedNasLimit:number|null;includeRenewal:boolean}|null;renewalRequest?:{status:string;requestedAt:string;subscriptionId:number;expiresAt:string}|null;planName:string|null;startsAt:string|null;metrics:Metrics|null;metricsReadAt:string|null;metricsStatus:string;metricsStale:boolean;id:number;name:string;slug:string;status:string;licenseNumber:string;ownerName:string;environmentId:number|null;environmentStatus:string|null;databaseName:string|null;databaseServerName:string|null;subscriptionStatus:string|null;expiresAt:string|null;reportedAt:string|null;lastSeenAt:string|null;onlineUsers:number|null;activeSessions:number|null;databaseStatus:string|null;radiusStatus:string|null};
 const labels:Record<string,string>={ready:"جاهزة",provisioning:"جارٍ التجهيز",pending:"بانتظار التجهيز",failed:"تحتاج معالجة",active:"نشط",disabled:"غير مفعّل",expired:"منتهي",healthy:"سليم",unknown:"غير معروف"};
 const label=(value:string|null)=>value?labels[value]||"غير محدد":"غير متاح";
@@ -440,6 +441,7 @@ export default function MasterNetworks({networkId}:{networkId?:number}){
  {loading?<CollectionState loading>جارٍ تحميل الشبكات…</CollectionState>:error&&!hasLoaded?<CollectionState><p role="alert">{error}</p><ProjectButton onClick={()=>setRevision(value=>value+1)}>إعادة المحاولة</ProjectButton></CollectionState>:!filtered.length?<CollectionState>لا توجد شبكات مطابقة.</CollectionState>:<CollectionGrid className={view==="row"?"!grid-cols-1":""}>{visible.map(item=>{
   const reading=health[item.environmentId??0],state=connectionState(item,reading);
   const issue=networkIssues(item,reading)[0];
+  const latestApiIncident=reading?.api.incidents?.[0];
   const connected=reading?.connectionMode==="direct"?reading.api.connected:reading?.ovpn.connected;
   const count=reading?.nasCount??0;
   const measured=count>0&&connected!=null&&!["unknown","stale","setup","setup_failed"].includes(state);
@@ -453,6 +455,7 @@ export default function MasterNetworks({networkId}:{networkId?:number}){
     <span className="flex justify-end"><Eye className="size-4 text-blue-600 dark:text-blue-300"/></span>
    </button>
    {(issue||reading?.checkedAt)&&<div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 border-t border-slate-100 pt-2 text-xs dark:border-white/10">{issue&&<span className="break-words text-amber-700 dark:text-amber-300">{issue.reason}{issue.affected? ` · ${issue.affected}${count>0?` من ${count}`:""} NAS`:""}</span>}{reading?.checkedAt&&<span className="text-slate-500 dark:text-slate-300">آخر فحص · {date(reading.checkedAt)}</span>}</div>}
+   {latestApiIncident&&<p className="mt-1 break-words text-xs text-slate-500 dark:text-slate-400">{latestApiIncident.name} · {latestApiIncident.recoveredAt?"عاد اتصال API":"آخر فشل API رُصد"} · {date(latestApiIncident.recoveredAt??latestApiIncident.lastFailureAt)}</p>}
   </CollectionCard>;
  })}</CollectionGrid>}
  <div className="flex items-center justify-between"><ProjectButton variant="secondary" disabled={currentPage===1} onClick={()=>setPage(currentPage-1)}>السابق</ProjectButton><span className="text-xs">{currentPage} / {pageCount}</span><ProjectButton variant="secondary" disabled={currentPage===pageCount} onClick={()=>setPage(currentPage+1)}>التالي</ProjectButton></div>
@@ -725,7 +728,19 @@ function NetworkDetails({item,health,days,now,error,refreshing,onRefresh}:{item:
      </li>)}</ul>}
    </ProjectInfoCard>
   </section>
-  <section id="network-history" className="scroll-mt-4">
+  <section id="network-history" className="space-y-4 scroll-mt-4">
+   <ProjectInfoCard className="space-y-3">
+    <h2 className="flex items-center gap-2 font-semibold"><ProjectCardIcon icon={History} tone="connections"/>سجل أعطال API والتعافي</h2>
+    {!health?.api.incidents?.length?<p className="text-sm text-slate-500 dark:text-slate-400">لا توجد أعطال API مسجّلة منذ تفعيل السجل.</p>:
+     <ol className="divide-y divide-slate-200 dark:divide-white/10">{health.api.incidents.map(incident=>{
+      const duration=incident.recoveredAt?Date.parse(incident.recoveredAt)-Date.parse(incident.startedAt):Date.parse(incident.lastFailureAt)-Date.parse(incident.startedAt);
+      return <li key={incident.nasId+":"+incident.startedAt} className="space-y-1 py-3 text-xs">
+       <p className="break-words font-semibold">{incident.name} · {apiFailureLabels[incident.code??""]||"تعذّر الاتصال"} {incident.port&&<bdi>TCP/{incident.port}</bdi>}</p>
+       <p>أول فشل · {date(incident.startedAt)} · آخر فشل · {date(incident.lastFailureAt)}</p>
+       <p className={incident.recoveredAt?"text-emerald-700 dark:text-emerald-300":"text-amber-700 dark:text-amber-300"}>{incident.recoveredAt?`عاد الاتصال · ${date(incident.recoveredAt)}`:"بانتظار نجاح مؤكد"}{duration>0&&` · ${incident.recoveredAt?"مدة الانقطاع":"المدة المرصودة"} ${observedDuration(Math.floor(duration/1000))}`}</p>
+      </li>;
+     })}</ol>}
+   </ProjectInfoCard>
    <ProjectInfoCard className="space-y-4">
     <div className="flex flex-wrap items-center justify-between gap-3">
      <div><h2 className="flex items-center gap-2 font-semibold"><ProjectCardIcon icon={History} tone="connections"/>سجل انقطاع الاتصال وعودته</h2><p className="mt-1 text-xs text-slate-500 dark:text-slate-400">توقيت اكتشاف الحالة حسب الفحص الدوري. المدد تقريبية، ويبدأ السجل من تفعيل المراقبة.</p></div>
