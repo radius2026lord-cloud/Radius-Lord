@@ -12,7 +12,7 @@ import {db} from '../config/db';
 import {encryptProvisioningSecret,decryptProvisioningSecret} from '../services/provisioning-secrets.service';
 import {splitTenantTemplate} from '../services/tenant-template.service';
 import {tenantSchemaFingerprint} from '../services/tenant-schema-fingerprint.service';
-const VERSION='tenant-20261106-v1';
+import {tenantSchemaVersion as VERSION,upgradeTenantSchema} from '../services/tenant-schema-upgrades.service';
 class ProvisioningFailure extends Error{constructor(public code:string){super(code);}}
 // Dedicated sequential worker: no production provisioning starts just by launching API.
 async function main(){const central=await db.pool.getConnection();let admin:mysql.Connection|undefined,app:mysql.Connection|undefined,radius:mysql.Connection|undefined,job:any,currentStep='preflight',locked=false;
@@ -54,6 +54,7 @@ async function main(){const central=await db.pool.getConnection();let admin:mysq
   await central.query("UPDATE environment_provisioning_steps SET resource_reference=? WHERE job_id=? AND step_code='database_template'",[digest,job.id]);
   await central.query("INSERT INTO schema_versions (tenant_id,version,status) VALUES (?,?,'running')",[job.tenant_id,VERSION]);
   for(const sql of splitTenantTemplate(template))await admin!.query({sql,timeout:30000});
+  await upgradeTenantSchema(admin!);
   importedFingerprint=await tenantSchemaFingerprint(admin!,d.db_name);
   await central.query("UPDATE environment_provisioning_steps SET resource_reference=? WHERE job_id=? AND step_code='database_template'",[digest+':'+importedFingerprint,job.id]);
   await central.query("UPDATE schema_versions SET status='success',applied_at=CURRENT_TIMESTAMP WHERE tenant_id=? AND version=? AND status='running'",[job.tenant_id,VERSION]);
@@ -64,7 +65,8 @@ async function main(){const central=await db.pool.getConnection();let admin:mysq
   const [previous]:any=await central.query("SELECT resource_reference FROM environment_provisioning_steps WHERE job_id=? AND step_code='database_schema_verify'",[job.id]);
   const currentFingerprint=await tenantSchemaFingerprint(admin!,d.db_name);
   const expected=importedFingerprint||previous[0]?.resource_reference;
-  if(expected&&currentFingerprint!==expected)throw new ProvisioningFailure('TENANT_SCHEMA_MISMATCH');
+  const releaseFingerprint=process.env.TENANT_SCHEMA_REFERENCE_SHA256;
+  if((expected&&currentFingerprint!==expected)||(releaseFingerprint&&currentFingerprint!==releaseFingerprint))throw new ProvisioningFailure('TENANT_SCHEMA_MISMATCH');
   if(!importedFingerprint){
    await central.query("UPDATE environment_provisioning_steps SET resource_reference=? WHERE job_id=? AND step_code='database_template'",[digest+':'+currentFingerprint,job.id]);
   }

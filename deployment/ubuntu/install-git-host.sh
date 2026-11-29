@@ -112,6 +112,7 @@ Unit=radius-lord-deploy.service
 WantedBy=timers.target
 UNIT
 install -m 750 -o "$deploy_user" -g "$deploy_user" "$source_dir/backup.example.sh" "$deploy_root/shared/hooks/backup.example.sh"
+install -m 750 -o "$deploy_user" -g "$deploy_user" "$source_dir/migrate.example.sh" "$deploy_root/shared/hooks/migrate.example.sh"
 systemctl daemon-reload
 systemctl enable radius-lord-backend.service radius-lord-frontend.service
 systemctl enable --now radius-lord-deploy.timer

@@ -271,12 +271,15 @@ def deploy(data):
             raise RuntimeError("A verified backup receipt is required.")
         state["backupId"] = backup["backupId"]
         if state["schemaChanges"]:
+            atomic(manifest_path, {**data, "schemaChanges": state["schemaChanges"],
+                                   "backupMysqlServerUuid": backup.get("mysqlServerUuid")})
             stage("migrate")
             migration_started = True
             result = hook(root / "shared/hooks/migrate", manifest_path, log, 3600, collect_failure=True)
             network_results = result.get("networks", [])
             state["networkResults"] = network_results if isinstance(network_results, list) and all(isinstance(row, dict) for row in network_results) else []
             state["centralMigration"] = result.get("central")
+            state["migrationError"] = result.get("error")
             backward_compatible = result.get("backwardCompatible") is True
             if result.get("status") != "succeeded" or not isinstance(network_results, list) or not all(isinstance(row, dict) for row in network_results):
                 raise RuntimeError("Migration did not complete.")
