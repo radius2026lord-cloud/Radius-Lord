@@ -686,7 +686,8 @@ CREATE TABLE `pppoe_accounts` (
   `created_at` datetime(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
   `updated_at` datetime(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
   `archived_at` datetime(6) DEFAULT NULL,
-  `archived_by` bigint UNSIGNED DEFAULT NULL
+  `archived_by` bigint UNSIGNED DEFAULT NULL,
+  `simultaneous_sessions_override` smallint UNSIGNED DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE `pppoe_account_radius_overrides` (

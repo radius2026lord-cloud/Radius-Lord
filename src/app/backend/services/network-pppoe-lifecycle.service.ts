@@ -225,16 +225,25 @@ export async function renewPppoeLine(scope:any,value:any,input:any={},replacemen
 export async function readPppoeProfileChangeOptions(scope:any,value:any){
  return withNetwork(scope,async app=>{
   await principal(app,scope);const id=Number(value);if(!Number.isSafeInteger(id)||id<1)throw new Error('PPPOE_LINE_INPUT');
-  const [rows]:any=await app.query("SELECT s.id subscription_id,s.package_version_id,s.lifecycle,DATE_FORMAT(s.expires_at,'%Y-%m-%dT%H:%i:%sZ') expires_at,DATE_FORMAT(s.grace_expires_at,'%Y-%m-%dT%H:%i:%sZ') grace_expires_at FROM pppoe_accounts a JOIN pppoe_subscriptions s ON s.id=(SELECT latest.id FROM pppoe_subscriptions latest WHERE latest.account_id=a.id AND latest.service_role='base' ORDER BY latest.id DESC LIMIT 1) WHERE a.id=? AND a.archived_at IS NULL",[id]);
+  const [rows]:any=await app.query("SELECT s.id subscription_id,s.package_version_id,s.lifecycle,s.effective_service_snapshot,s.quota_allowance_bytes,DATE_FORMAT(s.expires_at,'%Y-%m-%dT%H:%i:%sZ') expires_at,DATE_FORMAT(s.grace_expires_at,'%Y-%m-%dT%H:%i:%sZ') grace_expires_at FROM pppoe_accounts a JOIN pppoe_subscriptions s ON s.id=(SELECT latest.id FROM pppoe_subscriptions latest WHERE latest.account_id=a.id AND latest.service_role='base' ORDER BY latest.id DESC LIMIT 1) WHERE a.id=? AND a.archived_at IS NULL",[id]);
   if(!rows[0])throw new Error('PPPOE_LINE_UNAVAILABLE');
   const [settings]:any=await app.query('SELECT timezone,UTC_TIMESTAMP(6) now_utc FROM network_settings WHERE id=1');
   const zone=String(settings[0]?.timezone||'Asia/Damascus'),now=dateValue(settings[0].now_utc);
-  const [profiles]:any=await app.query("SELECT p.name,v.id package_version_id,v.service_snapshot FROM pppoe_packages p JOIN pppoe_package_versions v ON v.package_id=p.id AND v.version_no=(SELECT MAX(latest.version_no) FROM pppoe_package_versions latest WHERE latest.package_id=p.id) WHERE p.is_enabled=1 AND p.archived_at IS NULL AND p.package_type NOT IN('daily','addon') ORDER BY p.name,p.id");
+  const [profiles]:any=await app.query("SELECT p.name,v.id package_version_id,v.version_no,v.service_snapshot FROM pppoe_packages p JOIN pppoe_package_versions v ON v.package_id=p.id AND v.version_no=(SELECT MAX(latest.version_no) FROM pppoe_package_versions latest WHERE latest.package_id=p.id) WHERE p.is_enabled=1 AND p.archived_at IS NULL AND p.package_type NOT IN('daily','addon') ORDER BY p.name,p.id");
   const packages=profiles.map((row:any)=>{
    const service=typeof row.service_snapshot==='string'?JSON.parse(row.service_snapshot):{...row.service_snapshot};delete service.expires_at_override;
-   return {packageVersionId:Number(row.package_version_id),name:row.name,downloadBps:String(service.download_bps||0),uploadBps:String(service.upload_bps||0),quotaBytes:service.quota_bytes==null?null:String(service.quota_bytes),expiresAt:pppoeExpiry(now,service,zone).toISOString()};
+   return {packageVersionId:Number(row.package_version_id),name:row.name,versionNo:Number(row.version_no),downloadBps:String(service.download_bps||0),uploadBps:String(service.upload_bps||0),quotaBytes:service.quota_bytes==null?null:String(service.quota_bytes),expiresAt:pppoeExpiry(now,service,zone).toISOString()};
   });
-  return {subscriptionId:Number(rows[0].subscription_id),currentPackageVersionId:Number(rows[0].package_version_id),expiresAt:rows[0].expires_at,timeZone:zone,canPreserve:rows[0].lifecycle==='active'&&dateValue(rows[0].grace_expires_at||rows[0].expires_at)>now,packages};
+  const [currentVersions]:any=await app.query('SELECT version_no FROM pppoe_package_versions WHERE id=?',[rows[0].package_version_id]);
+  const raw=rows[0].effective_service_snapshot;
+  const service=(typeof raw==='string'?JSON.parse(raw):raw)??{};
+  const current={versionNo:currentVersions[0]?.version_no??null,downloadBps:service.download_bps??null,uploadBps:service.upload_bps??null,quotaBytes:rows[0].quota_allowance_bytes};
+  const [[runtime]]:any=await app.query(`SELECT
+   (SELECT COUNT(*) FROM pppoe_line_speed_boosts b WHERE b.account_id=a.id AND b.status='active') boost,
+   (SELECT COUNT(*) FROM radacct ra WHERE ra.username=r.current_username AND ra.acctstoptime IS NULL
+    AND COALESCE(ra.acctupdatetime,ra.acctstarttime)>=UTC_TIMESTAMP(6)-INTERVAL 6 MINUTE) sessions
+   FROM pppoe_accounts a JOIN radius_identities r ON r.id=a.radius_identity_id WHERE a.id=?`,[id]);
+  return {current,liveSessions:Number(runtime?.sessions??0),blockedReason:Number(runtime?.boost)>0?"يوجد رفع سرعة مؤقت نشط.":null,subscriptionId:Number(rows[0].subscription_id),currentPackageVersionId:Number(rows[0].package_version_id),expiresAt:rows[0].expires_at,timeZone:zone,canPreserve:rows[0].lifecycle==='active'&&dateValue(rows[0].grace_expires_at||rows[0].expires_at)>now,packages};
  });
 }
 export async function changePppoeLineProfile(scope:any,value:any,input:any){
@@ -245,6 +254,7 @@ export async function changePppoeLineProfile(scope:any,value:any,input:any){
   await principal(app,scope);
   const [rows]:any=await app.query("SELECT a.id,a.admin_status,a.radius_identity_id,r.current_username username,s.*,s.id subscription_id FROM pppoe_accounts a JOIN radius_identities r ON r.id=a.radius_identity_id JOIN pppoe_subscriptions s ON s.id=(SELECT latest.id FROM pppoe_subscriptions latest WHERE latest.account_id=a.id AND latest.service_role='base' ORDER BY latest.id DESC LIMIT 1) WHERE a.id=? AND a.archived_at IS NULL FOR UPDATE",[id]);
   const old=rows[0];if(!old)throw new Error('PPPOE_LINE_UNAVAILABLE');
+  if(input.expectedPackageVersionId!==undefined&&Number(old.package_version_id)!==Number(input.expectedPackageVersionId))throw new Error('PPPOE_LINE_PROFILE_CHANGED');
   if(Number(old.subscription_id)!==expected)throw new Error('PPPOE_LINE_RENEW_CHANGED');
   const [clock]:any=await app.query('SELECT UTC_TIMESTAMP(6) now_utc');
   if(old.lifecycle!=='active'||dateValue(old.grace_expires_at||old.expires_at)<=dateValue(clock[0].now_utc))throw new Error('PPPOE_LINE_PROFILE_INACTIVE');

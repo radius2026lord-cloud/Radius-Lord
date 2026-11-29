@@ -6,7 +6,7 @@ export async function ensureRadiusGroup(app:any,version:any){
  const [rates]:any=await app.query("SELECT id FROM radgroupreply WHERE groupname=? AND attribute='Mikrotik-Rate-Limit' LIMIT 1 FOR UPDATE",[version.radius_group_name]);
  if(!rates.length)await app.query("INSERT INTO radgroupreply(groupname,attribute,op,value) VALUES(?,'Mikrotik-Rate-Limit','=',?)",[version.radius_group_name,profileRateLimit(version.download_bps,version.upload_bps,readProfileQueue(radius.queue_settings),Number(radius.queue_factor||1))]);
  const [sessions]:any=await app.query("SELECT id FROM radgroupcheck WHERE groupname=? AND attribute='Simultaneous-Use' LIMIT 1 FOR UPDATE",[version.radius_group_name]);
- if(!sessions.length)await app.query("INSERT INTO radgroupcheck(groupname,attribute,op,value) VALUES(?,'Simultaneous-Use',':=',?)",[version.radius_group_name,String(version.simultaneous_sessions)]);
+ if(!sessions.length)await app.query("INSERT INTO radgroupcheck(groupname,attribute,op,value) VALUES(?,'Simultaneous-Use','=',?)",[version.radius_group_name,String(version.simultaneous_sessions)]);
  const [settings]:any=await app.query('SELECT radius_interim_update_seconds FROM network_settings WHERE id=1');
  const interimSeconds=Number(settings[0]?.radius_interim_update_seconds);
  if(!Number.isSafeInteger(interimSeconds)||interimSeconds<60)throw new Error('PPPOE_ACCOUNTING_INTERVAL_REQUIRED');

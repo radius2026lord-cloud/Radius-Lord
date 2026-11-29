@@ -1,3 +1,5 @@
+import {db} from '../config/db';
+import {checkNetworkNasApi} from './network-ovpn.service';
 import {ensureRadiusGroup} from './pppoe-radius-group.service';
 import {requirePppoePlanCapacity} from './network-plan-capacity.service';
 import {syncPppoeExpiration} from './pppoe-expiration-policy';
@@ -35,6 +37,84 @@ const packagesSql=`SELECT p.id package_id,p.name,p.package_type,p.base_price,p.o
  FROM pppoe_packages p JOIN pppoe_package_versions v ON v.id=(SELECT x.id FROM pppoe_package_versions x WHERE x.package_id=p.id ORDER BY x.version_no DESC LIMIT 1)
  WHERE p.is_enabled=1 AND p.archived_at IS NULL AND p.package_type NOT IN('daily','addon') ORDER BY p.id DESC`;
 
+function sessionLimit(value:unknown){
+ if(value===null||value===undefined||value==='')return null;
+ if((typeof value!=='number'&&typeof value!=='string')||!/^\d+$/.test(String(value)))invalid('simultaneousSessions');
+ const count=Number(value);
+ if(!Number.isInteger(count)||count<1||count>65535)invalid('simultaneousSessions');
+ return count;
+}
+
+async function writeSessionLimit(app:any,id:number,username:string,limit:number|null){
+ await app.query('UPDATE pppoe_accounts SET simultaneous_sessions_override=? WHERE id=?',[limit,id]);
+ await app.query("DELETE FROM radcheck WHERE username=? AND attribute='Simultaneous-Use'",[username]);
+ if(limit!==null)await app.query("INSERT INTO radcheck(username,attribute,op,value) VALUES(?,'Simultaneous-Use',':=',?)",[username,String(limit)]);
+}
+
+export async function updatePppoeLineSessionLimit(scope:any,value:any,input:any){
+ const id=integer(value,'id');
+ if(!Object.prototype.hasOwnProperty.call(input??{},'simultaneousSessions'))invalid('simultaneousSessions');
+ const limit=sessionLimit(input.simultaneousSessions);
+ return withNetwork(scope,async app=>{
+  await principal(app,scope);
+  await app.beginTransaction();
+  try{
+   const [rows]:any=await app.query(`SELECT r.current_username username FROM pppoe_accounts a
+    JOIN radius_identities r ON r.id=a.radius_identity_id
+    WHERE a.id=? AND a.archived_at IS NULL FOR UPDATE`,[id]);
+   if(!rows[0]?.username)throw new Error('PPPOE_LINE_UNAVAILABLE');
+   await writeSessionLimit(app,id,rows[0].username,limit);
+   await app.commit();
+   return {simultaneousSessions:limit};
+  }catch(error){await app.rollback();throw error;}
+ });
+}
+
+export async function inspectPppoeLineSpeed(scope:any,value:unknown){
+ const id=integer(value,'id');
+ return withNetwork(scope,async app=>{
+  await principal(app,scope);
+  const [items]:any=await app.query(`SELECT r.current_username username,s.id subscription_id,
+   JSON_UNQUOTE(JSON_EXTRACT(v.service_snapshot,'$.download_bps')) download,
+   JSON_UNQUOTE(JSON_EXTRACT(v.service_snapshot,'$.upload_bps')) upload,
+   (SELECT DATE_FORMAT(b.expires_at,'%Y-%m-%dT%H:%i:%sZ') FROM pppoe_line_speed_boosts b
+    WHERE b.account_id=a.id AND b.status='active' LIMIT 1) boost_until
+   FROM pppoe_accounts a JOIN radius_identities r ON r.id=a.radius_identity_id
+   LEFT JOIN pppoe_subscriptions s ON s.id=(SELECT MAX(id) FROM pppoe_subscriptions WHERE account_id=a.id AND service_role='base')
+   LEFT JOIN pppoe_package_versions v ON v.id=s.package_version_id WHERE a.id=? AND a.archived_at IS NULL`,[id]);
+  const line=items[0];if(!line?.username)throw new Error('PPPOE_LINE_UNAVAILABLE');
+  const [groups]:any=await app.query(`SELECT g.groupname,rr.value FROM radusergroup g
+   JOIN radgroupreply rr ON rr.groupname=g.groupname AND rr.attribute='Mikrotik-Rate-Limit'
+   WHERE g.username=? ORDER BY g.priority,g.id,rr.id LIMIT 1`,[line.username]);
+  const [user]:any=await app.query("SELECT value FROM radreply WHERE username=? AND attribute='Mikrotik-Rate-Limit' ORDER BY id LIMIT 1",[line.username]);
+  const [devices]:any=await app.query(`SELECT DISTINCT l.id,l.name FROM radacct ra
+   LEFT JOIN nas n ON n.nasname=ra.nasipaddress LEFT JOIN lord_nas l ON l.radius_nas_id=n.id AND l.archived_at IS NULL
+   WHERE ra.username=? AND ra.acctstoptime IS NULL
+   AND COALESCE(ra.acctupdatetime,ra.acctstarttime)>=UTC_TIMESTAMP(6)-INTERVAL 6 MINUTE ORDER BY l.id LIMIT 9`,[line.username]);
+  const results=[];
+  if(devices.length){
+   const central=await db.pool.getConnection();
+   try{
+    for(const device of devices.slice(0,8)){
+     if(!device.id){results.push({name:'NAS غير محدد',error:'NAS_NOT_MAPPED'});continue;}
+     try{
+      const result=await checkNetworkNasApi(central,app,Number(device.id),scope,line.username,undefined,true,true);
+      const traffic=result.traffic;
+      if(!traffic||!('queues' in traffic))throw new Error('NAS_API_INVALID_RESPONSE');
+      results.push({name:device.name,queues:traffic.queues});
+     }catch(error){
+      const code=(error as Error).message;
+      results.push({name:device.name,error:/^[A-Z0-9_]+$/.test(code)?code:'NAS_API_UNAVAILABLE'});
+     }
+    }
+   }finally{central.release();}
+  }
+  return {download:line.download,upload:line.upload,expected:user[0]?.value??groups[0]?.value??null,
+   reason:line.boost_until&&user[0]?'boost':user[0]?'override':groups[0]?.groupname==='rlr_'+line.subscription_id?'quota':'profile',
+   boostUntil:line.boost_until,results,truncated:devices.length>8};
+ });
+}
+
 export async function readPppoeLinePackages(scope:any){return withNetwork(scope,async app=>{await principal(app,scope);const [[packages],[servers],[settings],[serviceTypes],[connectionMethods]]:any=await Promise.all([app.query(packagesSql),app.query("SELECT n.id nas_id,COALESCE(NULLIF(l.name,''),NULLIF(n.shortname,''),n.nasname) name,n.nasname address,l.vendor FROM lord_nas l JOIN nas n ON n.id=l.radius_nas_id WHERE l.archived_at IS NULL AND l.is_enabled=1 AND FIND_IN_SET('ppp',l.radius_services)>0 ORDER BY l.name,l.id"),app.query('SELECT timezone FROM network_settings WHERE id=1'),app.query('SELECT id,code,name FROM service_types ORDER BY id'),app.query('SELECT id,service_type_id,code,name FROM connection_methods ORDER BY service_type_id,id')]);const timezone=String(settings[0]?.timezone||'Asia/Damascus');for(const item of packages)item.service_timezone=timezone;if(!packages.length||!servers.length){const [database]:any=await app.query('SELECT DATABASE() database_name');console.warn('[pppoe-lines] empty selector data',{database:database[0]?.database_name,profiles:packages.length,servers:servers.length});}return {packages,servers,serviceTypes,connectionMethods};});}
 
 export async function checkPppoeLineUsername(scope:any,value:any){
@@ -55,6 +135,7 @@ export async function createPppoeLine(scope:any,input:any,sharedConnection?:any,
   if(distributionBoxSerial.length>100||distributionBoxDescription.length>500||stationDeviceId&&newStation)invalid('installationDetails');
   const latitude=input.latitude==null||input.latitude===''?null:Number(input.latitude),longitude=input.longitude==null||input.longitude===''?null:Number(input.longitude);
   if((latitude===null)!==(longitude===null)||latitude!==null&&(!Number.isFinite(latitude)||latitude < -90||latitude > 90)||longitude!==null&&(!Number.isFinite(longitude)||longitude < -180||longitude > 180))invalid('location');
+  const simultaneousSessions=sessionLimit(input.simultaneousSessions);
   const allowedNasId=input.allowedNasId==null||input.allowedNasId===''?null:integer(input.allowedNasId,'allowedNasId');
   const username=String(input.username??'').trim().toLowerCase();if(!/^[a-z0-9_.@-]{1,64}$/.test(username))invalid('username');
   const password=String(input.password??'');if(!password||password.length>64||/[\u0000-\u001f\u007f\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]/g.test(password))invalid('password');
@@ -97,6 +178,7 @@ export async function createPppoeLine(scope:any,input:any,sharedConnection?:any,
   const legacyVendor=stationDevice&&['ubnt','mimosa','mikrotik'].includes(String(stationDevice.vendor))?stationDevice.vendor:null,stationIp=stationDevice?.management_ip||stationDevice?.managementIp||null;
   mark('pppoe_account.create');const [account]:any=await app.query("INSERT INTO pppoe_accounts(customer_id,radius_identity_id,line_name,admin_status,address,latitude,longitude,service_type_id,connection_method_id,distribution_box_serial,distribution_box_description,station_vendor,station_ip_address,station_device_id,allowed_nas_id,created_by) VALUES(?,?,?,'enabled',?,?,?,?,?,?,?,?,?,?,?,?)",[customerId,identityId,lineName||null,address||null,latitude,longitude,serviceTypeId,connectionMethodId,distributionBoxSerial||null,distributionBoxDescription||null,legacyVendor,stationIp,stationDevice?.id||null,allowedNasId,scope.managerId]);const accountId=Number(account.insertId);
   await ensureRadiusGroup(app,version);
+  if(simultaneousSessions!==null)await writeSessionLimit(app,accountId,username,simultaneousSessions);
   await app.query("INSERT INTO radcheck(username,attribute,op,value) VALUES(?,'Cleartext-Password',':=',?)",[username,password]);
   if(allowedNas)await app.query("INSERT INTO radcheck(username,attribute,op,value) VALUES(?,'NAS-IP-Address','==',?)",[username,String(allowedNas.nasname)]);
   await app.query('INSERT INTO radusergroup(username,groupname,priority) VALUES(?,?,1)',[username,version.radius_group_name]);
