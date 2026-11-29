@@ -122,7 +122,7 @@ def inspect():
     running = json.loads(current.read_text()) if current.is_file() else {}
     return {"ready": all(check["ok"] for check in checks), "checks": checks,
             "currentVersion": running.get("version"), "currentCommit": running.get("commit"),
-            "migrationReady": os.access(root / "shared/hooks/migrate", os.X_OK)}
+            "migrationReady": os.access(root / "shared/hooks/migrate", os.X_OK), "migrationProtocol": 1}
 
 
 def sql_changes(commit, previous):

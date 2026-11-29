@@ -765,6 +765,14 @@ git -C "$stage" push "$repo" "$ref"
                 self.events.put(('state', 'مرحلة الخادم: ' + str(state)))
                 last = state
             if state in terminal:
+                for network in data.get('networkResults') or []:
+                    outcome = {'upgraded': 'ترقّت', 'already_current': 'محدّثة مسبقًا'}.get(network.get('outcome'))
+                    result = outcome or {'failed': 'تعثّرت', 'pending': 'لم يبدأ الترحيل'}.get(network.get('status'), 'اكتمل التحقق')
+                    name = network.get('name') or network.get('database') or str(network.get('tenantId', ''))
+                    error = ' · ' + str(network['error']) if network.get('error') else ''
+                    self.events.put(('log', f'[ترحيل] {name} · {result}{error}\n'))
+                if data.get('migrationError'):
+                    self.events.put(('log', f"[ترحيل] {data['migrationError']}\n"))
                 if state != 'succeeded':
                     self.status(project, key, version, changes)
                     raise RuntimeError('حالة النشر: ' + state + ' — راجع السجل قبل أي إصدار آخر')

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Local-only Qt WebEngine shell sharing the existing deployment operations."""
+import base64
 import datetime as dt
 import importlib.util
 import json
@@ -48,6 +49,53 @@ class TrackedQueue(queue.Queue):
     def put(self, item, *args, **kwargs):
         identifier = getattr(self.owner.worker_context, 'identifier', None)
         return super().put((*item, identifier), *args, **kwargs)
+
+
+def migration_setup_command(project):
+    source = pathlib.Path(__file__).resolve().parents[1] / 'ubuntu'
+    if not (source / 'radius-deploy.py').is_file():
+        source = pathlib.Path(project) / 'deployment' / 'ubuntu'
+    worker = base64.b64encode((source / 'radius-deploy.py').read_bytes()).decode('ascii')
+    migrate = base64.b64encode((source / 'migrate.example.sh').read_bytes()).decode('ascii')
+    def payload(value):
+        return '\n'.join(value[index:index + 76] for index in range(0, len(value), 76))
+
+    # Use the existing deployment identity for every write under its directory.
+    lines = [
+        "sudo -u radiusdeploy -- bash -s <<'RADIUS_MIGRATION_SETUP'",
+        'set -euo pipefail',
+        'root=/srv/radius-lord',
+        'worker="$root/repository.git/hooks/radius-deploy.py"',
+        'migrate="$root/shared/hooks/migrate"',
+        'test -f "$root/host-config.json" && test -f "$worker" || { echo "Radius Lord receiver not found." >&2; exit 1; }',
+        'exec 9>>"$root/deployment.lock"',
+        'flock -n 9 || { echo "Deployment in progress. Try again when it finishes." >&2; exit 1; }',
+        'umask 077',
+        'saved=$(mktemp -d "$root/shared/hooks/migration-setup.XXXXXX")',
+        'worker_tmp=; migrate_tmp=',
+        'trap \'test -z "$worker_tmp" || rm -f -- "$worker_tmp"; test -z "$migrate_tmp" || rm -f -- "$migrate_tmp"\' EXIT',
+        'worker_tmp=$(mktemp "$worker.new.XXXXXX")',
+        'migrate_tmp=$(mktemp "$migrate.new.XXXXXX")',
+        'base64 --decode >"$worker_tmp" <<\'RADIUS_FILE_PAYLOAD\'',
+        payload(worker),
+        'RADIUS_FILE_PAYLOAD',
+        'base64 --decode >"$migrate_tmp" <<\'RADIUS_FILE_PAYLOAD\'',
+        payload(migrate),
+        'RADIUS_FILE_PAYLOAD',
+        'python3 -c \'import ast,sys; ast.parse(open(sys.argv[1], encoding="utf-8").read())\' "$worker_tmp"',
+        'bash -n "$migrate_tmp"',
+        'cp -p -- "$worker" "$saved/radius-deploy.py"',
+        'if test -e "$migrate"; then cp -p -- "$migrate" "$saved/migrate"; fi',
+        'chmod 750 "$worker_tmp" "$migrate_tmp"',
+        'mv -T -- "$worker_tmp" "$worker"',
+        'mv -T -- "$migrate_tmp" "$migrate"',
+        'printf "Migration hook installed. Previous files: %s\\n" "$saved"',
+        'if ! grep -q mysqlServerUuid "$root/shared/hooks/backup"; then',
+        '  echo "Verify that the existing backup hook returns mysqlServerUuid in its receipt."',
+        'fi',
+        'RADIUS_MIGRATION_SETUP',
+    ]
+    return '\n'.join(lines) + '\n'
 
 
 def readiness_failures(result):
@@ -269,8 +317,11 @@ print(json.dumps({'receiver':info,'services':states}))
                     newer = False
                 check('الإصدار الجديد أحدث من الجاري', newer)
             if result['preview']:
-                check('متطلبات ترحيل قواعد البيانات', not sql or info.get('migrationReady') is True,
-                      'لا توجد تغييرات SQL' if not sql else 'تغييرات SQL: %d؛ يجب أن يراجعها عامل الترحيل المعتمد' % len(sql))
+                migration_ready = info.get('migrationReady') is True and info.get('migrationProtocol') == 1
+                check('متطلبات ترحيل قواعد البيانات', not sql or migration_ready,
+                      'لا توجد ترقيات لقواعد البيانات في هذا الإصدار' if not sql else
+                      'تغييرات SQL: %d؛ سيُجدول الترحيل ضمن النشر' % len(sql) if migration_ready else
+                      'تغييرات SQL: %d؛ انسخ سكربت تهيئة الترحيل ثم أعد الفحص' % len(sql))
         except Exception as error:
             check('الاتصال وفحوص الخادم', False, str(error))
         for item in result['checks']:
@@ -386,6 +437,12 @@ class Bridge(QObject):
             if action == 'copy':
                 QApplication.clipboard().setText(str(data.get('text', '')))
                 self.send_event('notice', 'تم النسخ')
+                return
+            if action == 'copy-migration-setup':
+                if self.busy:
+                    raise RuntimeError('انتظر اكتمال العملية الجارية')
+                QApplication.clipboard().setText(migration_setup_command(self.core.project.get()))
+                self.send_event('notice', 'نُسخ سكربت تهيئة الترحيل. الصقه في طرفية Ubuntu بحساب إداري ثم أعد فحص الجاهزية.')
                 return
             if action == 'save-log':
                 path, _ = QFileDialog.getSaveFileName(self.window, 'حفظ السجل', 'radius-lord.log', 'Log (*.log)')
