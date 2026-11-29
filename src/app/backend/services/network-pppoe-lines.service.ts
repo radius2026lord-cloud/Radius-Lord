@@ -1,6 +1,6 @@
 import {db} from '../config/db';
 import {checkNetworkNasApi} from './network-ovpn.service';
-import {ensureRadiusGroup} from './pppoe-radius-group.service';
+import {ensureRadiusGroup,syncPppoeSessionLimit} from './pppoe-radius-group.service';
 import {requirePppoePlanCapacity} from './network-plan-capacity.service';
 import {syncPppoeExpiration} from './pppoe-expiration-policy';
 import {createEquipmentStationForPppoe} from './network-equipment.service';
@@ -45,12 +45,6 @@ function sessionLimit(value:unknown){
  return count;
 }
 
-async function writeSessionLimit(app:any,id:number,username:string,limit:number|null){
- await app.query('UPDATE pppoe_accounts SET simultaneous_sessions_override=? WHERE id=?',[limit,id]);
- await app.query("DELETE FROM radcheck WHERE username=? AND attribute='Simultaneous-Use'",[username]);
- if(limit!==null)await app.query("INSERT INTO radcheck(username,attribute,op,value) VALUES(?,'Simultaneous-Use',':=',?)",[username,String(limit)]);
-}
-
 export async function updatePppoeLineSessionLimit(scope:any,value:any,input:any){
  const id=integer(value,'id');
  if(!Object.prototype.hasOwnProperty.call(input??{},'simultaneousSessions'))invalid('simultaneousSessions');
@@ -59,11 +53,18 @@ export async function updatePppoeLineSessionLimit(scope:any,value:any,input:any)
   await principal(app,scope);
   await app.beginTransaction();
   try{
-   const [rows]:any=await app.query(`SELECT r.current_username username FROM pppoe_accounts a
-    JOIN radius_identities r ON r.id=a.radius_identity_id
+   const [rows]:any=await app.query(`SELECT r.current_username username
+    FROM pppoe_accounts a JOIN radius_identities r ON r.id=a.radius_identity_id
     WHERE a.id=? AND a.archived_at IS NULL FOR UPDATE`,[id]);
    if(!rows[0]?.username)throw new Error('PPPOE_LINE_UNAVAILABLE');
-   await writeSessionLimit(app,id,rows[0].username,limit);
+   const [profiles]:any=await app.query(`SELECT COALESCE(
+    NULLIF(JSON_UNQUOTE(JSON_EXTRACT(s.effective_service_snapshot,'$.simultaneous_sessions')),'null'),
+    NULLIF(JSON_UNQUOTE(JSON_EXTRACT(v.service_snapshot,'$.simultaneous_sessions')),'null')
+   ) profile_limit FROM pppoe_subscriptions s JOIN pppoe_package_versions v ON v.id=s.package_version_id
+   WHERE s.account_id=? AND s.service_role='base' ORDER BY s.id DESC LIMIT 1 FOR UPDATE`,[id]);
+   if(!profiles.length)throw new Error('PPPOE_LINE_UNAVAILABLE');
+   await app.query('UPDATE pppoe_accounts SET simultaneous_sessions_override=? WHERE id=?',[limit,id]);
+   await syncPppoeSessionLimit(app,rows[0].username,limit,profiles[0].profile_limit);
    await app.commit();
    return {simultaneousSessions:limit};
   }catch(error){await app.rollback();throw error;}
@@ -178,7 +179,8 @@ export async function createPppoeLine(scope:any,input:any,sharedConnection?:any,
   const legacyVendor=stationDevice&&['ubnt','mimosa','mikrotik'].includes(String(stationDevice.vendor))?stationDevice.vendor:null,stationIp=stationDevice?.management_ip||stationDevice?.managementIp||null;
   mark('pppoe_account.create');const [account]:any=await app.query("INSERT INTO pppoe_accounts(customer_id,radius_identity_id,line_name,admin_status,address,latitude,longitude,service_type_id,connection_method_id,distribution_box_serial,distribution_box_description,station_vendor,station_ip_address,station_device_id,allowed_nas_id,created_by) VALUES(?,?,?,'enabled',?,?,?,?,?,?,?,?,?,?,?,?)",[customerId,identityId,lineName||null,address||null,latitude,longitude,serviceTypeId,connectionMethodId,distributionBoxSerial||null,distributionBoxDescription||null,legacyVendor,stationIp,stationDevice?.id||null,allowedNasId,scope.managerId]);const accountId=Number(account.insertId);
   await ensureRadiusGroup(app,version);
-  if(simultaneousSessions!==null)await writeSessionLimit(app,accountId,username,simultaneousSessions);
+  if(simultaneousSessions!==null)await app.query('UPDATE pppoe_accounts SET simultaneous_sessions_override=? WHERE id=?',[simultaneousSessions,accountId]);
+  await syncPppoeSessionLimit(app,username,simultaneousSessions,version.simultaneous_sessions);
   await app.query("INSERT INTO radcheck(username,attribute,op,value) VALUES(?,'Cleartext-Password',':=',?)",[username,password]);
   if(allowedNas)await app.query("INSERT INTO radcheck(username,attribute,op,value) VALUES(?,'NAS-IP-Address','==',?)",[username,String(allowedNas.nasname)]);
   await app.query('INSERT INTO radusergroup(username,groupname,priority) VALUES(?,?,1)',[username,version.radius_group_name]);

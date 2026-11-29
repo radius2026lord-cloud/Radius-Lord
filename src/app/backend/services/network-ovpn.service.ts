@@ -481,10 +481,16 @@ async function readPppoeAppliedQueues(api:RouterApi,username:string){
  const rows=await api.command('/ppp/active/print',{'.proplist':'name,service,address'},['?name='+username]);
  const sessions=rows.filter(row=>row.name===username&&row.service==='pppoe');
  const queues=[];
+ const properties={'.proplist':'.id,name,dynamic,target,max-limit,burst-limit,burst-threshold,burst-time,priority,limit-at'};
+ const interfaceName='<pppoe-'+username+'>';
+ const interfaceQueues=sessions.length===1
+  ?await api.command('/queue/simple/print',properties,['?target='+interfaceName])
+  :[];
  for(const session of sessions){
   const target=String(session.address??'');
-  const matches=target?await api.command('/queue/simple/print',{'.proplist':'dynamic,target,max-limit,burst-limit,burst-threshold,burst-time,priority,limit-at'},['?target='+target+'/32']):[];
-  const dynamic=matches.filter(row=>String(row.dynamic)==='true'&&row.target===target+'/32');
+  const matches=target?await api.command('/queue/simple/print',properties,['?target='+target+'/32']):[];
+  const dynamic=[...matches,...interfaceQueues].filter(row=>String(row.dynamic)==='true'&&
+   ((target&&row.target===target+'/32')||(row.name===interfaceName&&row.target===interfaceName)));
   const queue=dynamic.length===1?dynamic[0]:null;
   queues.push({address:target,maxLimit:queue?.['max-limit']??null,burstLimit:queue?.['burst-limit']??null,
    burstThreshold:queue?.['burst-threshold']??null,burstTime:queue?.['burst-time']??null,

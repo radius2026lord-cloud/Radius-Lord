@@ -1,4 +1,4 @@
-import {ensureRadiusGroup} from './pppoe-radius-group.service';
+import {ensureRadiusGroup,syncPppoeSessionLimit} from './pppoe-radius-group.service';
 import {profileRateLimit,readProfileQueue} from './profile-rate-limit';
 import {processPppoeRadiusJobs} from './pppoe-radius-jobs.service';
 import {syncPppoeExpiration} from './pppoe-expiration-policy';
@@ -88,7 +88,7 @@ async function applyReducedSpeed(app:any,row:any,username:string,service:any){
   await app.query('INSERT INTO radgroupreply(groupname,attribute,op,value) VALUES '+values.map(()=>'(?,?,?,?)').join(','),values.flat());
  }
  if(!replyRows.some((item:any)=>item.attribute==='Mikrotik-Rate-Limit'))await app.query("INSERT INTO radgroupreply(groupname,attribute,op,value) VALUES(?,'Mikrotik-Rate-Limit','=',?)",[group,reduced]);
- const [checks]:any=await app.query('SELECT attribute,op,value FROM radgroupcheck WHERE groupname=?',[source]);
+ const [checks]:any=await app.query("SELECT attribute,op,value FROM radgroupcheck WHERE groupname=? AND attribute<>'Simultaneous-Use'",[source]);
  if(checks.length){const values=checks.map((item:any)=>[group,item.attribute,item.op,item.value]);await app.query('INSERT INTO radgroupcheck(groupname,attribute,op,value) VALUES '+values.map(()=>'(?,?,?,?)').join(','),values.flat());}
  const [changed]:any=await app.query('UPDATE radusergroup SET groupname=? WHERE username=? AND groupname=?',[group,username,source]);
  if(!changed.affectedRows)await app.query('INSERT INTO radusergroup(username,groupname,priority) VALUES(?,?,1)',[username,group]);
@@ -188,7 +188,7 @@ export async function renewPppoeLine(scope:any,value:any,input:any={},replacemen
 
  return withNetwork(scope,async app=>{await app.beginTransaction();let username='';let identityId=0;let accountId=Number(value);let disconnectPending=false;let applicationStatus='pending';try{
   await principal(app,scope);if(!Number.isSafeInteger(accountId)||accountId<1)throw new Error('PPPOE_LINE_INPUT');
-  const [rows]:any=await app.query("SELECT a.id,a.admin_status,a.radius_identity_id,r.current_username username,s.id subscription_id,s.lifecycle,s.package_version_id,s.expires_at,s.grace_expires_at FROM pppoe_accounts a JOIN radius_identities r ON r.id=a.radius_identity_id JOIN pppoe_subscriptions s ON s.id=(SELECT latest.id FROM pppoe_subscriptions latest WHERE latest.account_id=a.id AND latest.service_role='base' ORDER BY latest.id DESC LIMIT 1) WHERE a.id=? AND a.archived_at IS NULL FOR UPDATE",[accountId]);
+  const [rows]:any=await app.query("SELECT a.id,a.simultaneous_sessions_override,a.admin_status,a.radius_identity_id,r.current_username username,s.id subscription_id,s.lifecycle,s.package_version_id,s.expires_at,s.grace_expires_at FROM pppoe_accounts a JOIN radius_identities r ON r.id=a.radius_identity_id JOIN pppoe_subscriptions s ON s.id=(SELECT latest.id FROM pppoe_subscriptions latest WHERE latest.account_id=a.id AND latest.service_role='base' ORDER BY latest.id DESC LIMIT 1) WHERE a.id=? AND a.archived_at IS NULL FOR UPDATE",[accountId]);
   const old=rows[0];if(!old)throw new Error('PPPOE_LINE_UNAVAILABLE');username=String(old.username);identityId=Number(old.radius_identity_id);
   if(old.lifecycle==='pending')throw new Error('PPPOE_LINE_RENEW_PENDING');
   const [clock]:any=await app.query('SELECT UTC_TIMESTAMP(6) AS now_utc');const now=dateValue(clock[0].now_utc);
@@ -212,6 +212,7 @@ export async function renewPppoeLine(scope:any,value:any,input:any={},replacemen
   const [created]:any=await app.query("INSERT INTO pppoe_subscriptions(account_id,package_version_id,service_role,parent_subscription_id,created_by,event_type,previous_subscription_id,renewal_mode,base_price_snapshot,offer_price_snapshot,offer_ends_at_snapshot,effective_price_snapshot,currency_code,is_gift_snapshot,grace_source_snapshot,grace_days_snapshot,effective_service_snapshot,quota_allowance_bytes,lifecycle,activated_at,expires_at,grace_expires_at) VALUES(?,?,'base',NULL,?,?,?,'normal',?,?,?,?,?,?,?,?,?,?,'active',?,?,?)",[accountId,profile.package_version_id,scope.managerId,replacementVersion?'package_change':'renewal',old.subscription_id,basePrice,offerPrice,offerActive?profile.offer_ends_at:null,effectivePrice,profile.currency_code,gifted?1:0,graceSource,effectiveGraceDays,JSON.stringify(service),quota,sqlDate(activatedAt),sqlDate(expiresAt),effectiveGraceDays?sqlDate(effectiveGraceEnds):null]);
   await app.query('INSERT INTO pppoe_subscription_usage(subscription_id,upload_bytes,download_bytes) VALUES(?,0,0)',[created.insertId]);
   await ensureRadiusGroup(app,{...service,...profile});
+  await syncPppoeSessionLimit(app,username,old.simultaneous_sessions_override,service.simultaneous_sessions);
   if(replacementVersion)await app.query("DELETE FROM radreply WHERE username=? AND attribute='Mikrotik-Rate-Limit'",[username]);
   await app.query('DELETE FROM radusergroup WHERE username=?',[username]);await app.query('INSERT INTO radusergroup(username,groupname,priority) VALUES(?,?,1)',[username,profile.radius_group_name]);
   const keepLocked=old.admin_status!=='enabled';await markRejected(app,username,keepLocked);if(!keepLocked)await syncPppoeExpiration(app,username);
@@ -252,7 +253,7 @@ export async function changePppoeLineProfile(scope:any,value:any,input:any){
  if(mode==='restart')return renewPppoeLine(scope,id,{mode:'package',expectedSubscriptionId:expected},version);
  return withNetwork(scope,async app=>{await app.beginTransaction();try{
   await principal(app,scope);
-  const [rows]:any=await app.query("SELECT a.id,a.admin_status,a.radius_identity_id,r.current_username username,s.*,s.id subscription_id FROM pppoe_accounts a JOIN radius_identities r ON r.id=a.radius_identity_id JOIN pppoe_subscriptions s ON s.id=(SELECT latest.id FROM pppoe_subscriptions latest WHERE latest.account_id=a.id AND latest.service_role='base' ORDER BY latest.id DESC LIMIT 1) WHERE a.id=? AND a.archived_at IS NULL FOR UPDATE",[id]);
+  const [rows]:any=await app.query("SELECT a.id,a.simultaneous_sessions_override,a.admin_status,a.radius_identity_id,r.current_username username,s.*,s.id subscription_id FROM pppoe_accounts a JOIN radius_identities r ON r.id=a.radius_identity_id JOIN pppoe_subscriptions s ON s.id=(SELECT latest.id FROM pppoe_subscriptions latest WHERE latest.account_id=a.id AND latest.service_role='base' ORDER BY latest.id DESC LIMIT 1) WHERE a.id=? AND a.archived_at IS NULL FOR UPDATE",[id]);
   const old=rows[0];if(!old)throw new Error('PPPOE_LINE_UNAVAILABLE');
   if(input.expectedPackageVersionId!==undefined&&Number(old.package_version_id)!==Number(input.expectedPackageVersionId))throw new Error('PPPOE_LINE_PROFILE_CHANGED');
   if(Number(old.subscription_id)!==expected)throw new Error('PPPOE_LINE_RENEW_CHANGED');
@@ -267,6 +268,7 @@ export async function changePppoeLineProfile(scope:any,value:any,input:any){
   // Keep cycle dates, recorded usage, accounting segments and price snapshots intact.
   await app.query('UPDATE pppoe_subscriptions SET package_version_id=?,effective_service_snapshot=?,quota_allowance_bytes=? WHERE id=?',[version,JSON.stringify(service),service.quota_bytes??null,expected]);
   await ensureRadiusGroup(app,{...service,...profile});
+  await syncPppoeSessionLimit(app,old.username,old.simultaneous_sessions_override,service.simultaneous_sessions);
   await app.query("DELETE FROM radreply WHERE username=? AND attribute='Mikrotik-Rate-Limit'",[old.username]);
   await app.query('DELETE FROM radusergroup WHERE username=?',[old.username]);await app.query('INSERT INTO radusergroup(username,groupname,priority) VALUES(?,?,1)',[old.username,profile.radius_group_name]);
   const locked=old.admin_status!=='enabled';await markRejected(app,old.username,locked);if(!locked)await syncPppoeExpiration(app,old.username);

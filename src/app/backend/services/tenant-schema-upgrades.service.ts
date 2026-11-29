@@ -1,3 +1,6 @@
+import {readFile} from 'fs/promises';
+import {join} from 'path';
+import {splitTenantTemplate} from './tenant-template.service';
 import type {Connection, RowDataPacket} from 'mysql2/promise';
 
 type TenantUpgrade = {
@@ -37,17 +40,43 @@ export const tenantUpgrades: readonly TenantUpgrade[] = [{
     if (columns[0].COLUMN_TYPE !== 'smallint unsigned' || columns[0].IS_NULLABLE !== 'YES') {
       throw new Error('TENANT_LINE_SESSION_COLUMN_MISMATCH');
     }
-    const [rows] = await connection.query<RowDataPacket[]>(`SELECT id FROM radgroupcheck
-      WHERE attribute='Simultaneous-Use' AND op=':=' AND
-      (groupname IN (SELECT radius_group_name FROM pppoe_package_versions) OR groupname REGEXP '^rlr_[0-9]+$') LIMIT 1`);
-    return !rows.length;
+    return true;
   },
   async apply(connection) {
     const [columns] = await connection.query<RowDataPacket[]>(`SELECT COLUMN_NAME FROM information_schema.COLUMNS
       WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='pppoe_accounts' AND COLUMN_NAME='simultaneous_sessions_override'`);
     if (!columns.length) await connection.query('ALTER TABLE pppoe_accounts ADD COLUMN simultaneous_sessions_override SMALLINT UNSIGNED NULL');
-    await connection.query(`UPDATE radgroupcheck SET op='=' WHERE attribute='Simultaneous-Use' AND op=':=' AND
-      (groupname IN (SELECT radius_group_name FROM pppoe_package_versions) OR groupname REGEXP '^rlr_[0-9]+$')`);
+
+  },
+},{
+  version: 'tenant-20261129-pppoe-session-checks',
+  paths: ['src/app/backend/tenant-schema/20261129-pppoe-session-checks.sql'],
+  async verify(connection) {
+    const [groups] = await connection.query<RowDataPacket[]>(`
+      SELECT c.id FROM radgroupcheck c
+      LEFT JOIN pppoe_package_versions v ON v.radius_group_name=c.groupname
+      LEFT JOIN pppoe_subscriptions s ON c.groupname=CONCAT('rlr_', s.id)
+      WHERE c.attribute='Simultaneous-Use' AND (v.id IS NOT NULL OR s.id IS NOT NULL) LIMIT 1`);
+    if (groups.length) return false;
+    const [missing] = await connection.query<RowDataPacket[]>(`
+      SELECT a.id FROM pppoe_accounts a
+      JOIN radius_identities r ON r.id=a.radius_identity_id AND r.service_kind='pppoe'
+      WHERE a.archived_at IS NULL AND r.current_username IS NOT NULL
+        AND EXISTS (SELECT 1 FROM pppoe_subscriptions s WHERE s.account_id=a.id AND s.service_role='base')
+        AND NOT EXISTS (SELECT 1 FROM radcheck c WHERE c.username=r.current_username AND c.attribute='Simultaneous-Use')
+      LIMIT 1`);
+    return !missing.length;
+  },
+  async apply(connection) {
+    const sql = await readFile(join(__dirname, '../tenant-schema/20261129-pppoe-session-checks.sql'), 'utf8');
+    await connection.beginTransaction();
+    try {
+      for (const statement of splitTenantTemplate(sql)) await connection.query(statement);
+      await connection.commit();
+    } catch (error) {
+      await connection.rollback();
+      throw error;
+    }
   },
 }];
 
