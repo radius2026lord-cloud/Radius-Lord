@@ -595,7 +595,8 @@ CREATE TABLE `package_service_policies` (
   `upload_unit_id` smallint UNSIGNED DEFAULT NULL,
   `quota_unit_id` smallint UNSIGNED DEFAULT NULL,
   `reduced_download_unit_id` smallint UNSIGNED DEFAULT NULL,
-  `reduced_upload_unit_id` smallint UNSIGNED DEFAULT NULL
+  `reduced_upload_unit_id` smallint UNSIGNED DEFAULT NULL,
+  `queue_settings` JSON NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE `permissions` (

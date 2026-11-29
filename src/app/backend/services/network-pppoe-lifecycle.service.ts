@@ -1,3 +1,5 @@
+import {ensureRadiusGroup} from './pppoe-radius-group.service';
+import {profileRateLimit,readProfileQueue} from './profile-rate-limit';
 import {processPppoeRadiusJobs} from './pppoe-radius-jobs.service';
 import {syncPppoeExpiration} from './pppoe-expiration-policy';
 import {withNetwork} from './network-runtime.service';
@@ -70,7 +72,6 @@ async function markRejected(app:any,username:string,reject:boolean){
  if(reject)await app.query("DELETE FROM radreply WHERE username=? AND attribute='Session-Timeout'",[username]);
 }
 
-function radiusRate(value:any){const n=BigInt(String(value)),g=BigInt(1000000000),m=BigInt(1000000),k=BigInt(1000);if(n%g===BigInt(0))return n/g+'G';if(n%m===BigInt(0))return n/m+'M';if(n%k===BigInt(0))return n/k+'k';return String(n);}
 async function applyReducedSpeed(app:any,row:any,username:string,service:any){
  const group='rlr_'+String(row.id);
  const [membership]:any=await app.query('SELECT id FROM radusergroup WHERE username=? AND groupname=? LIMIT 1',[username,group]);
@@ -79,7 +80,8 @@ async function applyReducedSpeed(app:any,row:any,username:string,service:any){
  if(!base[0])throw new Error('PPPOE_LIFECYCLE_PROFILE');
  const download=service.reduced_download_bps,upload=service.reduced_upload_bps;
  if(!download||!upload)throw new Error('PPPOE_LIFECYCLE_POLICY');
- const reduced=radiusRate(upload)+'/'+radiusRate(download),source=base[0].radius_group_name;
+ const priority=readProfileQueue(service.queue_settings)?.priority;
+ const reduced=profileRateLimit(download,upload,priority?{priority}:null),source=base[0].radius_group_name;
  const [replyRows]:any=await app.query("SELECT attribute,op,value FROM radgroupreply WHERE groupname=?",[source]);
  if(replyRows.length){
   const values=replyRows.map((item:any)=>[group,item.attribute,item.op,item.attribute==='Mikrotik-Rate-Limit'?reduced:item.value]);
@@ -90,6 +92,11 @@ async function applyReducedSpeed(app:any,row:any,username:string,service:any){
  if(checks.length){const values=checks.map((item:any)=>[group,item.attribute,item.op,item.value]);await app.query('INSERT INTO radgroupcheck(groupname,attribute,op,value) VALUES '+values.map(()=>'(?,?,?,?)').join(','),values.flat());}
  const [changed]:any=await app.query('UPDATE radusergroup SET groupname=? WHERE username=? AND groupname=?',[group,username,source]);
  if(!changed.affectedRows)await app.query('INSERT INTO radusergroup(username,groupname,priority) VALUES(?,?,1)',[username,group]);
+ const [boosts]:any=await app.query("SELECT id,boosted_rate_limit FROM pppoe_line_speed_boosts WHERE account_id=? AND status='active' FOR UPDATE",[row.account_id]);
+ if(boosts.length){
+  await app.query("DELETE FROM radreply WHERE username=? AND attribute='Mikrotik-Rate-Limit' AND value=?",[username,boosts[0].boosted_rate_limit]);
+  await app.query("UPDATE pppoe_line_speed_boosts SET status='cancelled',reverted_at=UTC_TIMESTAMP(6) WHERE id=?",[boosts[0].id]);
+ }
  return true;
 }
 async function recordActivation(app:any,sub:any,username:string,startedAt:Date,zone:string){
@@ -188,7 +195,7 @@ export async function renewPppoeLine(scope:any,value:any,input:any={},replacemen
   if(input?.expectedSubscriptionId!==undefined&&Number(input.expectedSubscriptionId)!==Number(old.subscription_id))throw new Error('PPPOE_LINE_RENEW_CHANGED');
   const replacedActive=old.lifecycle==='active'&&dateValue(old.grace_expires_at||old.expires_at)>now;
   if(!['active','ended'].includes(String(old.lifecycle)))throw new Error('PPPOE_LINE_RENEW_UNAVAILABLE');
-  const [profileRows]:any=await app.query("SELECT p.id package_id,p.name,p.base_price,p.offer_price,p.offer_ends_at,p.currency_code,p.is_gift,p.package_type,v.id package_version_id,v.version_no,v.radius_group_name,v.service_snapshot FROM pppoe_package_versions oldv JOIN pppoe_packages p ON p.id=oldv.package_id JOIN pppoe_package_versions v ON v.package_id=p.id AND v.version_no=(SELECT MAX(latest.version_no) FROM pppoe_package_versions latest WHERE latest.package_id=p.id) WHERE oldv.id=? AND p.is_enabled=1 AND p.archived_at IS NULL FOR UPDATE",[replacementVersion??old.package_version_id]);
+  const [profileRows]:any=await app.query("SELECT p.id package_id,p.name,p.base_price,p.offer_price,p.offer_ends_at,p.currency_code,p.is_gift,p.package_type,v.id package_version_id,v.version_no,v.radius_group_name,v.service_snapshot,v.radius_snapshot FROM pppoe_package_versions oldv JOIN pppoe_packages p ON p.id=oldv.package_id JOIN pppoe_package_versions v ON v.package_id=p.id AND v.version_no=(SELECT MAX(latest.version_no) FROM pppoe_package_versions latest WHERE latest.package_id=p.id) WHERE oldv.id=? AND p.is_enabled=1 AND p.archived_at IS NULL FOR UPDATE",[replacementVersion??old.package_version_id]);
   const profile=profileRows[0];if(!profile)throw new Error('PPPOE_LINE_RENEW_PROFILE_UNAVAILABLE');
   if(replacementVersion&&(['daily','addon'].includes(profile.package_type)||Number(profile.package_version_id)!==replacementVersion))throw new Error('PPPOE_LINE_PROFILE_CHANGED');
   if(replacementVersion){const [boosts]:any=await app.query("SELECT id FROM pppoe_line_speed_boosts WHERE account_id=? AND status='active' FOR UPDATE",[accountId]);if(boosts.length)throw new Error('PPPOE_LINE_PROFILE_BOOST_ACTIVE');}
@@ -204,6 +211,7 @@ export async function renewPppoeLine(scope:any,value:any,input:any={},replacemen
   const quota=service.quota_bytes??null;
   const [created]:any=await app.query("INSERT INTO pppoe_subscriptions(account_id,package_version_id,service_role,parent_subscription_id,created_by,event_type,previous_subscription_id,renewal_mode,base_price_snapshot,offer_price_snapshot,offer_ends_at_snapshot,effective_price_snapshot,currency_code,is_gift_snapshot,grace_source_snapshot,grace_days_snapshot,effective_service_snapshot,quota_allowance_bytes,lifecycle,activated_at,expires_at,grace_expires_at) VALUES(?,?,'base',NULL,?,?,?,'normal',?,?,?,?,?,?,?,?,?,?,'active',?,?,?)",[accountId,profile.package_version_id,scope.managerId,replacementVersion?'package_change':'renewal',old.subscription_id,basePrice,offerPrice,offerActive?profile.offer_ends_at:null,effectivePrice,profile.currency_code,gifted?1:0,graceSource,effectiveGraceDays,JSON.stringify(service),quota,sqlDate(activatedAt),sqlDate(expiresAt),effectiveGraceDays?sqlDate(effectiveGraceEnds):null]);
   await app.query('INSERT INTO pppoe_subscription_usage(subscription_id,upload_bytes,download_bytes) VALUES(?,0,0)',[created.insertId]);
+  await ensureRadiusGroup(app,{...service,...profile});
   if(replacementVersion)await app.query("DELETE FROM radreply WHERE username=? AND attribute='Mikrotik-Rate-Limit'",[username]);
   await app.query('DELETE FROM radusergroup WHERE username=?',[username]);await app.query('INSERT INTO radusergroup(username,groupname,priority) VALUES(?,?,1)',[username,profile.radius_group_name]);
   const keepLocked=old.admin_status!=='enabled';await markRejected(app,username,keepLocked);if(!keepLocked)await syncPppoeExpiration(app,username);
@@ -242,12 +250,13 @@ export async function changePppoeLineProfile(scope:any,value:any,input:any){
   if(old.lifecycle!=='active'||dateValue(old.grace_expires_at||old.expires_at)<=dateValue(clock[0].now_utc))throw new Error('PPPOE_LINE_PROFILE_INACTIVE');
   if(Number(old.package_version_id)===version)throw new Error('PPPOE_LINE_PROFILE_SAME');
   const [boosts]:any=await app.query("SELECT id FROM pppoe_line_speed_boosts WHERE account_id=? AND status='active' FOR UPDATE",[id]);if(boosts.length)throw new Error('PPPOE_LINE_PROFILE_BOOST_ACTIVE');
-  const [profiles]:any=await app.query("SELECT p.name,v.id,v.radius_group_name,v.service_snapshot FROM pppoe_packages p JOIN pppoe_package_versions v ON v.package_id=p.id AND v.version_no=(SELECT MAX(latest.version_no) FROM pppoe_package_versions latest WHERE latest.package_id=p.id) WHERE v.id=? AND p.is_enabled=1 AND p.archived_at IS NULL AND p.package_type NOT IN('daily','addon') FOR UPDATE",[version]);
+  const [profiles]:any=await app.query("SELECT p.name,v.id,v.radius_group_name,v.service_snapshot,v.radius_snapshot FROM pppoe_packages p JOIN pppoe_package_versions v ON v.package_id=p.id AND v.version_no=(SELECT MAX(latest.version_no) FROM pppoe_package_versions latest WHERE latest.package_id=p.id) WHERE v.id=? AND p.is_enabled=1 AND p.archived_at IS NULL AND p.package_type NOT IN('daily','addon') FOR UPDATE",[version]);
   const profile=profiles[0];if(!profile)throw new Error('PPPOE_LINE_PROFILE_CHANGED');
   const service=typeof profile.service_snapshot==='string'?JSON.parse(profile.service_snapshot):{...profile.service_snapshot};
   const [settings]:any=await app.query('SELECT timezone FROM network_settings WHERE id=1');service.timezone=String(settings[0]?.timezone||'Asia/Damascus');service.starts_at='activation';service.expires_at_override=dateValue(old.expires_at).toISOString();
   // Keep cycle dates, recorded usage, accounting segments and price snapshots intact.
   await app.query('UPDATE pppoe_subscriptions SET package_version_id=?,effective_service_snapshot=?,quota_allowance_bytes=? WHERE id=?',[version,JSON.stringify(service),service.quota_bytes??null,expected]);
+  await ensureRadiusGroup(app,{...service,...profile});
   await app.query("DELETE FROM radreply WHERE username=? AND attribute='Mikrotik-Rate-Limit'",[old.username]);
   await app.query('DELETE FROM radusergroup WHERE username=?',[old.username]);await app.query('INSERT INTO radusergroup(username,groupname,priority) VALUES(?,?,1)',[old.username,profile.radius_group_name]);
   const locked=old.admin_status!=='enabled';await markRejected(app,old.username,locked);if(!locked)await syncPppoeExpiration(app,old.username);

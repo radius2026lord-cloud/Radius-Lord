@@ -1,3 +1,4 @@
+import {readProfileQueue} from './profile-rate-limit';
 import {profileReferences,normalizeProfile} from './profile-definition.service';
 import {createHash} from 'crypto';
 import {withNetwork} from './network-runtime.service';
@@ -13,14 +14,33 @@ async function saveProfileVersion(app:any,id:number,refs:any,boost:any=null){
  const packageRow=packages[0],policy=policies[0];
  const find=(rows:any[],key:any)=>rows.find((row:any)=>Number(row.id)===Number(key))||null;
  const snapshot={...policy,package:packageRow,units:{download:find(refs.speedUnits,policy.download_unit_id),upload:find(refs.speedUnits,policy.upload_unit_id),quota:find(refs.dataUnits,policy.quota_unit_id),time:find(refs.timeUnits,policy.duration_unit_id),reducedDownload:find(refs.speedUnits,policy.reduced_download_unit_id),reducedUpload:find(refs.speedUnits,policy.reduced_upload_unit_id)},currency:find(refs.currencies,packageRow.currency_id),exclude_from_financials:packageRow.package_type==='free',timezone:refs.settings.timezone,graceSource:refs.settings.grace_policy,globalGraceDays:Number(refs.settings.global_grace_days||0),expiryAlignment:policy.starts_at==='creation'&&policy.validity_mode==='fixed_day'?'next_occurrence':null,temporarySpeedBoost:boost?{multiplier:Number(boost.multiplier),startedAt:boost.started_at,expiresAt:boost.expires_at}:null};
- const radius={...(defaults[0]||{}),download_bps:policy.download_bps,upload_bps:policy.upload_bps};
+ const radius={...(defaults[0]||{}),download_bps:policy.download_bps,upload_bps:policy.upload_bps,queue_settings:readProfileQueue(policy.queue_settings),queue_factor:Number(boost?.multiplier??1)};
  await app.query('INSERT INTO pppoe_package_versions(package_id,version_no,radius_group_name,service_snapshot,radius_snapshot) VALUES(?,?,?,?,?)',[id,number,group,JSON.stringify(snapshot),JSON.stringify(radius)]);
  return number;
 }
 
 export async function readNetworkProfiles(scope:any){return withNetwork(scope,async app=>{const refs=await profileReferences(app);const [items]:any=await app.query(`SELECT ${fields} FROM pppoe_packages p LEFT JOIN package_service_policies s ON s.package_id=p.id LEFT JOIN package_radius_defaults d ON d.package_id=p.id LEFT JOIN pppoe_package_speed_boosts b ON b.package_id=p.id AND b.status='active' WHERE ${scope.archiveMode?'p.archived_at IS NOT NULL':'p.archived_at IS NULL'} ORDER BY p.id DESC LIMIT 200`);return {items:items.map((row:any)=>({...row,version:hash(row)})),units:refs.timeUnits,references:refs};});}
+async function profileNameTaken(app:any,name:string,id:number,locking=false){
+ const [rows]:any=await app.query('SELECT id FROM pppoe_packages WHERE name=? AND id<>? LIMIT 1'+(locking?' FOR UPDATE':''),[name,id]);
+ return rows.length>0;
+}
+export async function checkProfileName(scope:any,name:string,id:number){
+ return withNetwork(scope, async app=>{
+  const access=await managerAccess(app,scope.managerId,scope.authVersion);
+  if(access.role!=='principal')throw new Error('NETWORK_AUTH');
+  return {available:!await profileNameTaken(app,name.trim(),id)};
+ });
+}
+function duplicateProfileName(){
+ const error=Object.assign(new Error('PROFILE_INPUT'),{fields:{name:'اسم البروفايل مستخدم في هذه الشبكة.'}});
+ throw error;
+}
 export async function mutateNetworkProfile(scope:any,input:any){return withNetwork(scope,async app=>{await app.beginTransaction();try{const access=await managerAccess(app,scope.managerId,scope.authVersion);if(access.role!=='principal')throw new Error('NETWORK_AUTH');let id=Number(input.id),before:any=null;
  if(input.action==='currency-default'){const currencyId=Number(input.currencyId);const [currencies]:any=await app.query('SELECT id FROM currencies WHERE id=? AND is_enabled=1',[currencyId]);if(!currencies.length)throw new Error('PROFILE_INPUT');const [settings]:any=await app.query('SELECT default_currency_id FROM network_settings WHERE id=1 FOR UPDATE');if(!settings[0])throw new Error('NETWORK_SETTINGS_MISSING');await app.query('UPDATE network_settings SET default_currency_id=? WHERE id=1',[currencyId]);await app.query("INSERT INTO activity_log(actor_manager_id,actor_snapshot,actor_kind,action_code,target_type,target_id,before_data,after_data,result) VALUES(?,?,'manager','network.currency.update','network_settings',1,?,?,'success')",[scope.managerId,JSON.stringify({id:access.manager.id,full_name:access.manager.full_name}),JSON.stringify(settings[0]),JSON.stringify({default_currency_id:currencyId})]);await app.commit();return {success:true};}
+ if(['create','update','create-speed-batch'].includes(input.action)){
+  const [settings]:any=await app.query('SELECT id FROM network_settings WHERE id=1 FOR UPDATE');
+  if(!settings.length)throw new Error('NETWORK_SETTINGS_MISSING');
+ }
  if(input.action==='create-speed-batch'){
   const refs=await profileReferences(app),requested=Array.isArray(input.speeds)?input.speeds:[];
   if(!requested.length||requested.length>100)throw new Error('PROFILE_SPEED_BATCH_INPUT');
@@ -36,7 +56,9 @@ export async function mutateNetworkProfile(scope:any,input:any){return withNetwo
   const bySpeed=new Map<string,any>();for(const row of existingRows){const speed=`${Number(row.download_bps)}/${Number(row.upload_bps)}`;if(!bySpeed.has(speed))bySpeed.set(speed,row);}
   const results:any[]=[];
   for(const [key,speed] of unique){const found=bySpeed.get(key);if(found){results.push({id:Number(found.package_version_id),name:found.name,version:Number(found.version_no),speed:key,existing:true});continue;}
-   const name=`${speedName(speed.downloadBps)}/${speedName(speed.uploadBps)}`;
+   const preferredName=`${speedName(speed.downloadBps)}/${speedName(speed.uploadBps)}`;
+   let name=preferredName;
+   for(let suffix=2;await profileNameTaken(app,name,0,true);suffix++)name=preferredName+' ('+suffix+')';
    const definition=normalizeProfile({...defaults,action:'create',name,packageType:'prepaid',enabled:true,downloadValue:toUnitValue(speed.downloadBps,defaults.downloadUnitId),uploadValue:toUnitValue(speed.uploadBps,defaults.uploadUnitId)},refs);
    const packageValues=[definition.name,definition.description||null,definition.type,definition.price,definition.currency.code,definition.currency.id,definition.offerPrice,definition.offerEndsAt,definition.gift?1:0,definition.dailyPackageId,definition.enabled?1:0];
    const [created]:any=await app.query('INSERT INTO pppoe_packages(name,description,package_type,base_price,currency_code,currency_id,offer_price,offer_ends_at,is_gift,daily_package_id,is_enabled,owner_manager_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',[...packageValues,scope.managerId]);
@@ -53,6 +75,7 @@ export async function mutateNetworkProfile(scope:any,input:any){return withNetwo
  if(['create','update'].includes(input.action)){
  if(input.action==='update'){if(!Number.isSafeInteger(id)||id<1)throw new Error('PROFILE_INPUT');const [rows]:any=await app.query(`SELECT ${fields} FROM pppoe_packages p JOIN package_service_policies s ON s.package_id=p.id LEFT JOIN package_radius_defaults d ON d.package_id=p.id LEFT JOIN pppoe_package_speed_boosts b ON b.package_id=p.id AND b.status='active' WHERE p.id=? AND p.archived_at IS NULL FOR UPDATE`,[id]);before=rows[0];if(!before||input.version!==hash(before))throw new Error('PROFILE_CONFLICT');if(before.boost_id)throw new Error('PROFILE_BOOST_ACTIVE');}
  const refs=await profileReferences(app),definition=normalizeProfile(input,refs);
+ if(definition.name!==before?.name&&await profileNameTaken(app,definition.name,before?.id??0,true))duplicateProfileName();
  if(definition.dailyPackageId){const [daily]:any=await app.query("SELECT id FROM pppoe_packages WHERE id=? AND package_type='daily' AND is_enabled=1 AND archived_at IS NULL AND owner_manager_id=? FOR UPDATE",[definition.dailyPackageId,before?.owner_manager_id||scope.managerId]);if(!daily.length)throw new Error('PROFILE_INPUT');}
  if(input.action==='update'&&definition.type!=='daily'){const [links]:any=await app.query('SELECT id FROM pppoe_packages WHERE daily_package_id=? FOR UPDATE',[id]);if(links.length){const error:any=new Error('PROFILE_INPUT');error.fields={packageType:'هذا البروفايل مرتبط كباقة يومية. أزل روابطه أولًا قبل تغيير نوعه.'};throw error;}}
  const packageValues=[definition.name,definition.description||null,definition.type,definition.price,definition.currency.code,definition.currency.id,definition.offerPrice,definition.offerEndsAt,definition.gift?1:0,definition.dailyPackageId,definition.enabled?1:0];

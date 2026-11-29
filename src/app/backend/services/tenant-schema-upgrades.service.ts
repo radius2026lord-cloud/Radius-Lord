@@ -1,4 +1,4 @@
-import type {Connection} from 'mysql2/promise';
+import type {Connection, RowDataPacket} from 'mysql2/promise';
 
 type TenantUpgrade = {
   version: string;
@@ -9,7 +9,24 @@ type TenantUpgrade = {
 
 // Keep entries in release order. An upgrade must support retry after partial DDL
 // and preserve compatibility with the previous release.
-export const tenantUpgrades: readonly TenantUpgrade[] = [];
+export const tenantUpgrades: readonly TenantUpgrade[] = [{
+  version: 'tenant-20261129-profile-queue',
+  paths: ['src/app/backend/tenant-schema/create_tenant_database.sql'],
+  async verify(connection) {
+    const [rows] = await connection.query<RowDataPacket[]>(`
+      SELECT DATA_TYPE, IS_NULLABLE FROM information_schema.COLUMNS
+      WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='package_service_policies'
+        AND COLUMN_NAME='queue_settings'`);
+    if (!rows.length) return false;
+    if (rows[0].DATA_TYPE !== 'json' || rows[0].IS_NULLABLE !== 'YES') {
+      throw new Error('TENANT_PROFILE_QUEUE_COLUMN_MISMATCH');
+    }
+    return true;
+  },
+  async apply(connection) {
+    await connection.query('ALTER TABLE package_service_policies ADD COLUMN queue_settings JSON NULL');
+  },
+}];
 
 export const tenantSchemaVersion = tenantUpgrades[tenantUpgrades.length - 1]?.version ?? 'tenant-20261106-v1';
 

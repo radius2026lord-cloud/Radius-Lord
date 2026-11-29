@@ -1,3 +1,4 @@
+import {profileRateLimit} from './profile-rate-limit';
 import {lookup} from 'dns/promises';
 import {db} from '../config/db';
 import {readPrivateSetting} from './radius-provision.service';
@@ -12,18 +13,9 @@ function toBps(value:any){
  if(!Number.isFinite(mbps)||mbps<=0||mbps>1_000_000||Math.round(mbps*1000)!==mbps*1000)throw new Error('PPPOE_SPEED_BOOST_INPUT');
  return BigInt(Math.round(mbps*1_000_000));
 }
-function formatBps(value:bigint){
- for(const [size,suffix] of [[1_000_000_000n,'G'],[1_000_000n,'M'],[1_000n,'k']] as const)if(value%size===0n)return `${value/size}${suffix}`;
- return String(value);
-}
-function rateLimit(downloadBps:bigint,uploadBps:bigint){
- // RouterOS Mikrotik-Rate-Limit order in this project is upload/download.
- return `${formatBps(uploadBps)}/${formatBps(downloadBps)}`;
-}
-
 function remoteCoaScript(rows:CoaSession[]){
  const payload=Buffer.from(JSON.stringify(rows)).toString('base64');
- return `import base64,json,ipaddress,os,re,subprocess,tempfile,concurrent.futures\nitems=json.loads(base64.b64decode('${payload}'))\ndef quoted(value): return '"'+str(value).replace('\\\\','\\\\\\\\').replace('"','\\\\"').replace('\\r','').replace('\\n','')+'"'\ndef send(item):\n try:\n  host=item['host'];port=int(item['port']);session=item['sessionId'];username=item['username'];nas=ipaddress.IPv4Address(item['nasIp']);rate=item['rateLimit']\n  if host.startswith('[') and host.endswith(']'): host=host[1:-1]\n  if not re.fullmatch(r'[A-Za-z0-9._:-]{1,255}',host) or not 1<=port<=65535 or not 1<=len(session)<=64 or not username or any(ch in username for ch in '\\r\\n') or not re.fullmatch(r'[0-9.]+[kKmMgG]?/[0-9.]+[kKmMgG]?',rate) or not item['secret']: return {'status':'transport_error','cause':'invalid_request'}\n  target=('['+host+']' if ':' in host and not host.startswith('[') else host)+':'+str(port)\n  packet='User-Name = '+quoted(username)+'\\nNAS-IP-Address = '+str(nas)+'\\nAcct-Session-Id = '+quoted(session)+'\\nMikrotik-Rate-Limit = '+quoted(rate)+'\\n'\n  fd,path=tempfile.mkstemp(prefix='rl-coa-',dir='/run')\n  try:\n   os.fchmod(fd,0o600)\n   with os.fdopen(fd,'w') as secret_file: secret_file.write(item['secret'])\n   result=subprocess.run(['/usr/bin/radclient','-r','1','-t','2','-S',path,target,'coa'],input=packet,text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=6,check=False)\n   output=result.stdout or ''
+ return `import base64,json,ipaddress,os,re,subprocess,tempfile,concurrent.futures\nitems=json.loads(base64.b64decode('${payload}'))\ndef quoted(value): return '"'+str(value).replace('\\\\','\\\\\\\\').replace('"','\\\\"').replace('\\r','').replace('\\n','')+'"'\ndef send(item):\n try:\n  host=item['host'];port=int(item['port']);session=item['sessionId'];username=item['username'];nas=ipaddress.IPv4Address(item['nasIp']);rate=item['rateLimit']\n  if host.startswith('[') and host.endswith(']'): host=host[1:-1]\n  if not re.fullmatch(r'[A-Za-z0-9._:-]{1,255}',host) or not 1<=port<=65535 or not 1<=len(session)<=64 or not username or any(ch in username for ch in '\\r\\n') or not re.fullmatch(r'[0-9.]+[kKmMgG]?/[0-9.]+[kKmMgG]?(?: [0-9.]+[kKmMgG]?/[0-9.]+[kKmMgG]? [0-9.]+[kKmMgG]?/[0-9.]+[kKmMgG]? [0-9]+/[0-9]+ [1-8](?: [0-9.]+[kKmMgG]?/[0-9.]+[kKmMgG]?)?)?',rate) or not item['secret']: return {'status':'transport_error','cause':'invalid_request'}\n  target=('['+host+']' if ':' in host and not host.startswith('[') else host)+':'+str(port)\n  packet='User-Name = '+quoted(username)+'\\nNAS-IP-Address = '+str(nas)+'\\nAcct-Session-Id = '+quoted(session)+'\\nMikrotik-Rate-Limit = '+quoted(rate)+'\\n'\n  fd,path=tempfile.mkstemp(prefix='rl-coa-',dir='/run')\n  try:\n   os.fchmod(fd,0o600)\n   with os.fdopen(fd,'w') as secret_file: secret_file.write(item['secret'])\n   result=subprocess.run(['/usr/bin/radclient','-r','1','-t','2','-S',path,target,'coa'],input=packet,text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=6,check=False)\n   output=result.stdout or ''
    status='ack' if 'CoA-ACK' in output else 'nak' if 'CoA-NAK' in output else 'no_reply'
    cause=next((line.split('=',1)[1].strip()[:80] for line in output.splitlines() if 'Error-Cause' in line and '=' in line),'')
    return {'status':status,'cause':cause}\n  finally:\n   try: os.unlink(path)\n   except FileNotFoundError: pass\n except Exception: return {'status':'transport_error','cause':''}\nwith concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool: results=list(pool.map(send,items))\nprint(json.dumps({'attempted':len(items),'acknowledged':sum(1 for result in results if result.get('status')=='ack'),'responses':results}))\n`;
@@ -65,19 +57,22 @@ export async function startPppoeLineSpeedBoost(scope:any,lineValue:any,input:any
   if(access.role!=='principal'&&!access.permissions.includes('customers.update'))throw new Error('NETWORK_AUTH');
   await app.beginTransaction();let username='',originalRate='',boostedRate='',coaAcknowledgedSessions:any[]=[];
   try{
-   const [accounts]:any=await app.query(`SELECT p.id,p.radius_identity_id,p.admin_status,r.current_username username,sp.lifecycle,sp.expires_at
+   const [accounts]:any=await app.query(`SELECT p.id,p.radius_identity_id,p.admin_status,r.current_username username,sp.id subscription_id,sp.lifecycle,sp.expires_at
     FROM pppoe_accounts p JOIN radius_identities r ON r.id=p.radius_identity_id
     JOIN pppoe_subscriptions sp ON sp.id=(SELECT s.id FROM pppoe_subscriptions s WHERE s.account_id=p.id AND s.service_role='base' ORDER BY s.id DESC LIMIT 1)
     WHERE p.id=? AND p.archived_at IS NULL FOR UPDATE`,[id]);
    const account=accounts[0];if(!account)throw new Error('PPPOE_LINE_UNAVAILABLE');username=String(account.username);
    if(account.admin_status!=='enabled'||account.lifecycle!=='active'||account.expires_at&&new Date(account.expires_at).getTime()<=Date.now())throw new Error('PPPOE_SPEED_BOOST_LINE_INACTIVE');
+   const [reduced]:any=await app.query('SELECT id FROM radusergroup WHERE username=? AND groupname=? LIMIT 1',[username,'rlr_'+account.subscription_id]);
+   if(reduced.length)throw new Error('PPPOE_SPEED_BOOST_QUOTA_REDUCED');
    const sessions=await getActiveSessions(app,username);if(!sessions.length)throw new Error('PPPOE_SPEED_BOOST_SESSION_REQUIRED');
    const [existing]:any=await app.query("SELECT id FROM pppoe_line_speed_boosts WHERE account_id=? AND status='active' FOR UPDATE",[id]);if(existing.length)throw new Error('PPPOE_SPEED_BOOST_ACTIVE');
    const [overrides]:any=await app.query("SELECT op,value FROM radreply WHERE username=? AND attribute='Mikrotik-Rate-Limit' ORDER BY id",[username]);
    const [groups]:any=await app.query(`SELECT rr.value FROM radusergroup ug JOIN radgroupreply rr ON rr.groupname=ug.groupname
     WHERE ug.username=? AND rr.attribute='Mikrotik-Rate-Limit' ORDER BY ug.priority,ug.id,rr.id LIMIT 1`,[username]);
    originalRate=String(overrides[0]?.value||groups[0]?.value||'');if(!originalRate)throw new Error('PPPOE_SPEED_BOOST_RATE_UNAVAILABLE');
-   boostedRate=rateLimit(downloadBps,uploadBps);
+   const priority=Number(originalRate.trim().split(/\s+/)[4]);
+   boostedRate=profileRateLimit(downloadBps,uploadBps,Number.isInteger(priority)&&priority>=1&&priority<=8?{priority}:null);
    const originalOverrides=JSON.stringify(overrides.map((row:any)=>({op:String(row.op),value:String(row.value)})));
    const durationSeconds=durationValue*units[durationUnit];
    const [clock]:any=await app.query('SELECT UTC_TIMESTAMP(6) started_at,DATE_ADD(UTC_TIMESTAMP(6),INTERVAL '+durationSeconds+' SECOND) expires_at');
