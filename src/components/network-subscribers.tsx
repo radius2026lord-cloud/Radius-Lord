@@ -275,6 +275,19 @@ export default function NetworkSubscribers({endpoint,basePath,networkName="",tab
   const match=/^(\d+(?:\.\d+)?)([kmg]?)$/i.exec(value);
   return match?Number(match[1])*(({k:1e3,m:1e6,g:1e9} as Record<string,number>)[match[2].toLowerCase()]??1):null;
  };
+ const speedPair=(value:string|null|undefined)=>{
+  const [upload="",download=upload]=(value??"").trim().split("/");
+  return {upload,download};
+ };
+ const formatQueueRate=(raw:string,zero:string)=>{
+  const bps=queueRateBps(raw);
+  return bps===null?"غير متاح":bps===0?zero:bitRateLabel(bps);
+ };
+ const formatQueueTime=(raw:string)=>{
+  const seconds=/^(\d+(?:\.\d+)?)s?$/.exec(raw);
+  if(seconds)return Number(seconds[1])===0?"غير مفعّل":`${seconds[1]} ثانية`;
+  return raw||"غير متاح";
+ };
  const compareQueueMax=(expected:string|null,actual:string|null)=>{
   if(!expected||!actual)return "تعذر مقارنة سقف السرعة";
   const [up,down=up]=expected.trim().split(/\s+/)[0].split("/");
@@ -1120,26 +1133,67 @@ export default function NetworkSubscribers({endpoint,basePath,networkName="",tab
 <SubscriberCardPrintDialog open={printCardOpen} onClose={()=>setPrintCardOpen(false)} endpoint={endpoint} basePath={basePath} networkName={networkName} person={detail?{id:detail.id,first_name:detail.first_name,last_name:detail.last_name,phone:detail.phone}:null}/>
 <FloatingNotice error={pppoeNoticeError} warning={pppoeNoticeWarning} message={pppoeNoticeMessage} onDismiss={()=>{setPppoeNoticeError("");setPppoeNoticeWarning("");setPppoeNoticeMessage("");}}/>
  <ProjectDialog open={Boolean(speedCheck)} title="فحص السرعة المطبّقة" onClose={()=>{speedCheckRequest.current++;setSpeedCheck(null);}}>
-  {speedCheck?.error?<p role="alert">{speedCheck.error}</p>:!speedCheck?.data?<CollectionState loading>جارٍ فحص طابور الخط…</CollectionState>:
-   <div className="space-y-3 text-sm">
-    <ProjectInfoCard className="space-y-2">
-     <p>إصدار البروفايل · تنزيل {speedCheck.data.download?bitRateLabel(Number(speedCheck.data.download)):"—"} · رفع {speedCheck.data.upload?bitRateLabel(Number(speedCheck.data.upload)):"—"}</p>
-     <p>قيمة RADIUS المتوقعة · <bdi dir="ltr">{speedCheck.data.expected??"غير متاحة"}</bdi></p>
-     <p>{speedCheck.data.reason==="quota"?"سرعة مخفّضة بعد نفاد الحصة":speedCheck.data.reason==="boost"?`رفع مؤقت حتى ${detailDate(speedCheck.data.boostUntil,speedCheck.line.service_timezone)}`:speedCheck.data.reason==="override"?"إعداد سرعة خاص باليوزر":"سرعة البروفايل"}</p>
+  {speedCheck?.error?<p role="alert">{speedCheck.error}</p>:!speedCheck?.data?<CollectionState loading>جارٍ فحص طابور الخط…</CollectionState>:(()=>{
+   const {data,line}=speedCheck;
+   const expected=speedPair(data.expected?.trim().split(/\s+/)[0]);
+   const source=data.reason==="quota"?"سرعة مخفّضة بعد نفاد الحصة":data.reason==="boost"?`رفع مؤقت حتى ${detailDate(data.boostUntil,line.service_timezone)}`:data.reason==="override"?"إعداد سرعة خاص باليوزر":"سرعة البروفايل";
+   const directions=[{key:"download",label:"التنزيل",Icon:Download},{key:"upload",label:"الرفع",Icon:Upload}] as const;
+   return <div className="space-y-4 text-sm">
+    <ProjectInfoCard className="space-y-3">
+     <h3 className="flex items-center gap-2 font-semibold"><ProjectCardIcon icon={Gauge} tone="info"/>السرعة المتوقعة</h3>
+     <p className="text-xs text-slate-600 dark:text-slate-300">{source}</p>
+     <div className="grid min-w-0 gap-2 sm:grid-cols-2">
+      {directions.map(({key,label,Icon})=><div key={key} className="min-w-0 rounded-xl border border-slate-200 p-3 dark:border-white/10">
+       <p className="flex items-center gap-2 text-xs font-semibold"><Icon aria-hidden="true" className={key==="download"?"h-4 w-4 text-sky-600":"h-4 w-4 text-violet-600"}/>{label}</p>
+       <p className="mt-1 font-semibold"><bdi>{formatQueueRate(expected[key],"بلا حد")}</bdi></p>
+       <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">البروفايل · <bdi>{data[key]==null?"غير متاح":formatQueueRate(String(data[key]),"بلا حد")}</bdi></p>
+      </div>)}
+     </div>
+     {data.expected&&<details className="text-xs text-slate-600 dark:text-slate-300"><summary className="cursor-pointer">قيمة RADIUS التقنية</summary><code dir="ltr" className="mt-2 block break-all">{data.expected}</code></details>}
     </ProjectInfoCard>
-    {!speedCheck.data.results.length&&<p>لا توجد جلسة نشطة للفحص في سجل المحاسبة.</p>}
-    {speedCheck.data.results.map((device,index)=><ProjectInfoCard key={index} className="space-y-2">
-     <p className="font-semibold">{device.name}</p>
-     {device.error?<p role="status">تعذرت قراءة MikroTik · <bdi>{device.error}</bdi></p>:!device.queues?.length?<p>لا توجد جلسة نشطة للفحص على هذا الجهاز.</p>:device.queues.map((queue,i)=><div className="space-y-1 border-t border-slate-200 pt-2 dark:border-white/10" key={i}>
-      <p>الجلسة · <bdi>{queue.address||"—"}</bdi></p>
-      <p>سقف الطابور (رفع/تنزيل) · <bdi dir="ltr">{queue.maxLimit??"تعذر تحديد الطابور"}</bdi></p>
-      <p>{compareQueueMax(speedCheck.data!.expected,queue.maxLimit)}</p>
-      {queue.burstLimit&&<p>Burst · <bdi dir="ltr">{queue.burstLimit}</bdi> · العتبة <bdi dir="ltr">{queue.burstThreshold}</bdi> · نافذة القياس <bdi dir="ltr">{queue.burstTime}</bdi></p>}
-      {queue.limitAt&&<p>الحد الأدنى · <bdi dir="ltr">{queue.limitAt}</bdi> · الأولوية <bdi>{queue.priority}</bdi></p>}
-     </div>)}
+    {!data.results.length&&<p>لا توجد جلسة نشطة للفحص في سجل المحاسبة.</p>}
+    {data.results.map((device,index)=><ProjectInfoCard key={index} className="space-y-3">
+     <h3 className="flex min-w-0 items-center gap-2 font-semibold"><ProjectCardIcon icon={Server} tone="info"/><span className="break-words">{device.name}</span></h3>
+     {device.error?<p role="status" className="break-words">تعذرت قراءة MikroTik · <bdi>{device.error}</bdi></p>:!device.queues?.length?<p>لا توجد جلسة نشطة للفحص على هذا الجهاز.</p>:device.queues.map((queue,i)=>{
+      const max=speedPair(queue.maxLimit);
+      const burst=speedPair(queue.burstLimit);
+      const threshold=speedPair(queue.burstThreshold);
+      const time=speedPair(queue.burstTime);
+      const minimum=speedPair(queue.limitAt);
+      const priority=speedPair(queue.priority);
+      const result=compareQueueMax(data.expected,queue.maxLimit);
+      const matched=result==="سقف السرعة مطابق";
+      const different=result==="سقف السرعة مختلف";
+      const ResultIcon=matched?CheckCircle2:different?ShieldAlert:Search;
+      return <div className="min-w-0 space-y-3 border-t border-slate-200 pt-3 dark:border-white/10" key={i}>
+       <div className="flex flex-wrap items-center justify-between gap-2">
+        <p className="flex items-center gap-2 text-xs"><Wifi aria-hidden="true" className="h-4 w-4 text-sky-600"/>الجلسة <bdi>{queue.address||"العنوان غير متاح"}</bdi></p>
+        <p className={`flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-semibold ${matched?"bg-emerald-50 text-emerald-700 dark:bg-emerald-500/10 dark:text-emerald-300":different?"bg-amber-50 text-amber-800 dark:bg-amber-500/10 dark:text-amber-300":"bg-slate-100 text-slate-700 dark:bg-white/10 dark:text-slate-200"}`}><ResultIcon aria-hidden="true" className="h-4 w-4"/>{result}</p>
+       </div>
+       {queue.maxLimit===null?<p className="text-xs">تعذّر تحديد طابور هذه الجلسة.</p>:<div className="grid min-w-0 items-start gap-2 sm:grid-cols-2">
+        {directions.map(({key,label,Icon})=>{
+         const hasBurst=queueRateBps(burst[key]);
+         return <div key={key} className="min-w-0 space-y-2 rounded-xl border border-slate-200 p-3 dark:border-white/10">
+          <h4 className="flex items-center gap-2 text-xs font-semibold"><Icon aria-hidden="true" className={key==="download"?"h-4 w-4 text-sky-600":"h-4 w-4 text-violet-600"}/>{label}</h4>
+          <dl className="space-y-1.5 text-xs">
+           <div className="flex justify-between gap-2"><dt>السقف المطبّق</dt><dd className="font-semibold"><bdi>{formatQueueRate(max[key],"بلا حد")}</bdi></dd></div>
+           <div className="flex justify-between gap-2"><dt>الزيادة المؤقتة (Burst)</dt><dd><bdi>{formatQueueRate(burst[key],"غير مفعّلة")}</bdi></dd></div>
+           {hasBurst!==null&&hasBurst>0&&<>
+            <div className="flex justify-between gap-2"><dt>عتبة السماح بالزيادة</dt><dd><bdi>{formatQueueRate(threshold[key],"صفر")}</bdi></dd></div>
+            <div className="flex justify-between gap-2"><dt>نافذة قياس المتوسط</dt><dd><bdi>{formatQueueTime(time[key])}</bdi></dd></div>
+           </>}
+           <div className="flex justify-between gap-2"><dt>الحد الأدنى</dt><dd><bdi>{formatQueueRate(minimum[key],"دون حد أدنى")}</bdi></dd></div>
+           <div className="flex justify-between gap-2"><dt>الأولوية</dt><dd><bdi>{priority[key]&&priority[key]!=="0"?priority[key]:"غير متاحة"}</bdi></dd></div>
+          </dl>
+         </div>;
+        })}
+       </div>}
+      </div>;
+     })}
     </ProjectInfoCard>)}
-    {speedCheck.data.truncated&&<p>عُرضت نتائج أول ثمانية أجهزة NAS.</p>}
-   </div>}
+    {data.truncated&&<p>عُرضت نتائج أول ثمانية أجهزة NAS.</p>}
+   </div>;
+  })()}
  </ProjectDialog>
  <ProjectDialog open={Boolean(sessionLine)} title="حد الاتصالات المتزامنة" onClose={()=>setSessionLine(null)} busy={pppoeLineBusyId!==null} footer={<ProjectButton disabled={pppoeLineBusyId!==null} onClick={()=>void saveSessionLimit()}>حفظ الحد</ProjectButton>}>
   <label className="block space-y-2 text-sm">عدد الجلسات لهذا اليوزر
