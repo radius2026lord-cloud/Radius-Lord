@@ -340,6 +340,7 @@ export default function NetworkSubscribers({endpoint,basePath,networkName="",tab
  const [pppoeSpeedLine,setPppoeSpeedLine]=useState<SubscriberLine|null>(null);
  const [pppoeSpeedRate,setPppoeSpeedRate]=useState({upload:0,download:0});
  const [pppoeSpeedHistory,setPppoeSpeedHistory]=useState<Array<{at:number;upload:number;download:number}>>([]);
+ const [monitorQueue,setMonitorQueue]=useState<{key:string;upload:number;download:number;burst:number}|null>(null);
  const [pppoeGraphPoint,setPppoeGraphPoint]=useState<number|null>(null);
  const [pppoeLiveTraffic,setPppoeLiveTraffic]=useState<{uploadBytes:string;downloadBytes:string;checkedAt:string;lastSeen:string|null;connected:boolean;customerName:string|null;serverName:string|null;serverAddress:string|null;pingMs:number|null;pingLoss:number|null;pingStatus:"ok"|"timeout"|"unavailable"|"offline";pingError:"permission"|"command_failed"|null;error:string|null}>({uploadBytes:'0',downloadBytes:'0',checkedAt:'',lastSeen:null,connected:false,customerName:null,serverName:null,serverAddress:null,pingMs:null,pingLoss:null,pingStatus:"offline",pingError:null,error:null});
  const pppoeSpeedSampleRef=useRef<{at:number;upload:number;download:number}|null>(null);
@@ -386,8 +387,8 @@ export default function NetworkSubscribers({endpoint,basePath,networkName="",tab
  useEffect(()=>{
   if(!pppoeSpeedLine||!pppoeSpeedLine.customer_id)return;
   let live=true;
-  pppoeSpeedSampleRef.current=null;setPppoeSpeedRate({upload:0,download:0});setPppoeSpeedHistory([]);setPppoeGraphPoint(null);setPppoeLiveTraffic({uploadBytes:'0',downloadBytes:'0',checkedAt:'',lastSeen:null,connected:false,customerName:pppoeSpeedLine.customer_name||null,serverName:pppoeSpeedLine.nas_name||null,serverAddress:pppoeSpeedLine.nas_ip||null,pingMs:null,pingLoss:null,pingStatus:"offline",pingError:null,error:null});
-  const read=async()=>{try{const response=await fetch(`${endpoint}/subscribers/${pppoeSpeedLine.customer_id}/pppoe-lines/${pppoeSpeedLine.id}/traffic`,{credentials:"include",cache:"no-store"}),data=await response.json();if(!live)return;if(!response.ok)throw new Error(data.message||"تعذر قراءة حركة الخط من API.");const now=Date.now(),traffic=data.traffic,upload=Number(traffic?.uploadBytes||0),download=Number(traffic?.downloadBytes||0),previous=pppoeSpeedSampleRef.current;let nextRate={upload:0,download:0};const rateAvailable=Boolean(previous&&data.connected&&traffic?.connected&&upload>=previous.upload&&download>=previous.download&&now-previous.at<=10_000);if(previous&&rateAvailable){const seconds=Math.max(.1,(now-previous.at)/1000);nextRate={upload:Math.max(0,(upload-previous.upload)*8/seconds),download:Math.max(0,(download-previous.download)*8/seconds)};}pppoeSpeedSampleRef.current=data.connected&&traffic?.connected?{at:now,upload,download}:null;setPppoeSpeedRate(nextRate);setPppoeLiveTraffic({uploadBytes:String(traffic?.uploadBytes||'0'),downloadBytes:String(traffic?.downloadBytes||'0'),checkedAt:data.checkedAt||new Date(now).toISOString(),lastSeen:data.session?.lastSeen||null,connected:Boolean(data.connected&&traffic?.connected),customerName:data.customer?.name||pppoeSpeedLine.customer_name||null,serverName:data.server?.name||null,serverAddress:data.server?.address||null,pingMs:typeof traffic?.ping?.averageMs==="number"&&Number.isFinite(traffic.ping.averageMs)?traffic.ping.averageMs:null,pingLoss:typeof traffic?.ping?.packetLoss==="number"&&Number.isFinite(traffic.ping.packetLoss)?traffic.ping.packetLoss:null,pingStatus:traffic?.ping?.status||(!data.connected?"offline":"unavailable"),pingError:traffic?.ping?.reason==="permission"?"permission":traffic?.ping?.reason==="command_failed"?"command_failed":null,error:null});setPppoeSpeedLine(current=>current&&current.id===pppoeSpeedLine.id?{...current,session_started_at:data.session?.startedAt||current.session_started_at,last_seen:data.session?.lastSeen||current.last_seen,session_seconds:data.traffic?.sessionSeconds??(data.connected?current.session_seconds:null),framed_ip:data.traffic?.framedIp||data.session?.framedIp||current.framed_ip,nas_ip:data.server?.address||current.nas_ip,nas_name:data.server?.name||current.nas_name,live_sessions:data.connected?1:0}:current);if(rateAvailable)setPppoeSpeedHistory(history=>[...history.filter(point=>point.at>=now-60_000),{at:now,...nextRate}].slice(-16));}catch(error){if(live){pppoeSpeedSampleRef.current=null;setPppoeLiveTraffic(current=>({...current,error:error instanceof Error?error.message:"تعذر قراءة حركة الخط من API."}));}}};
+  pppoeSpeedSampleRef.current=null;setPppoeSpeedRate({upload:0,download:0});setPppoeSpeedHistory([]);setPppoeGraphPoint(null);setMonitorQueue(null);setPppoeLiveTraffic({uploadBytes:'0',downloadBytes:'0',checkedAt:'',lastSeen:null,connected:false,customerName:pppoeSpeedLine.customer_name||null,serverName:pppoeSpeedLine.nas_name||null,serverAddress:pppoeSpeedLine.nas_ip||null,pingMs:null,pingLoss:null,pingStatus:"offline",pingError:null,error:null});
+  const read=async()=>{try{const response=await fetch(`${endpoint}/subscribers/${pppoeSpeedLine.customer_id}/pppoe-lines/${pppoeSpeedLine.id}/traffic`,{credentials:"include",cache:"no-store"}),data=await response.json();if(!live)return;if(!response.ok)throw new Error(data.message||"تعذر قراءة حركة الخط من API.");const now=Date.now(),traffic=data.traffic,upload=Number(traffic?.uploadBytes||0),download=Number(traffic?.downloadBytes||0),previous=pppoeSpeedSampleRef.current;let nextRate={upload:0,download:0};const rateAvailable=Boolean(previous&&data.connected&&traffic?.connected&&upload>=previous.upload&&download>=previous.download&&now-previous.at<=10_000);if(previous&&rateAvailable){const seconds=Math.max(.1,(now-previous.at)/1000);nextRate={upload:Math.max(0,(upload-previous.upload)*8/seconds),download:Math.max(0,(download-previous.download)*8/seconds)};}pppoeSpeedSampleRef.current=data.connected&&traffic?.connected?{at:now,upload,download}:null;setPppoeSpeedRate(nextRate);setPppoeLiveTraffic({uploadBytes:String(traffic?.uploadBytes||'0'),downloadBytes:String(traffic?.downloadBytes||'0'),checkedAt:data.checkedAt||new Date(now).toISOString(),lastSeen:data.session?.lastSeen||null,connected:Boolean(data.connected&&traffic?.connected),customerName:data.customer?.name||pppoeSpeedLine.customer_name||null,serverName:data.server?.name||null,serverAddress:data.server?.address||null,pingMs:typeof traffic?.ping?.averageMs==="number"&&Number.isFinite(traffic.ping.averageMs)?traffic.ping.averageMs:null,pingLoss:typeof traffic?.ping?.packetLoss==="number"&&Number.isFinite(traffic.ping.packetLoss)?traffic.ping.packetLoss:null,pingStatus:traffic?.ping?.status||(!data.connected?"offline":"unavailable"),pingError:traffic?.ping?.reason==="permission"?"permission":traffic?.ping?.reason==="command_failed"?"command_failed":null,error:null});setPppoeSpeedLine(current=>current&&current.id===pppoeSpeedLine.id?{...current,session_started_at:data.session?.startedAt||current.session_started_at,last_seen:data.session?.lastSeen||current.last_seen,session_seconds:data.traffic?.sessionSeconds??(data.connected?current.session_seconds:null),framed_ip:data.traffic?.framedIp||data.session?.framedIp||null,nas_ip:data.server?.address||current.nas_ip,nas_name:data.server?.name||current.nas_name,live_sessions:data.connected?1:0}:current);if(rateAvailable)setPppoeSpeedHistory(history=>[...history.filter(point=>point.at>=now-120_000),{at:now,...nextRate}].slice(-32));}catch(error){if(live){pppoeSpeedSampleRef.current=null;setPppoeLiveTraffic(current=>({...current,error:error instanceof Error?error.message:"تعذر قراءة حركة الخط من API."}));}}};
   let timer=0;const poll=async()=>{await read();if(live)timer=window.setTimeout(poll,4000);};void poll();
   return()=>{live=false;window.clearTimeout(timer);pppoeSpeedSampleRef.current=null;};
  },[endpoint,pppoeSpeedLine?.customer_id,pppoeSpeedLine?.id]);
@@ -1026,10 +1027,41 @@ export default function NetworkSubscribers({endpoint,basePath,networkName="",tab
  const bytesLabel=(value:string|number)=>{let n=Number(value||0);if(!Number.isFinite(n)||n<0)n=0;const units=["بايت","KB","MB","GB","TB"];let u=0;while(n>=1024&&u<units.length-1){n/=1024;u++;}return n.toLocaleString("ar",{maximumFractionDigits:2})+" "+units[u];};
  const bitRateLabel=(value:number)=>{const n=Number.isFinite(value)&&value>0?value:0;return n>=1_000_000?(n/1_000_000).toLocaleString("ar",{maximumFractionDigits:2})+" Mbps":n>=1_000?(n/1_000).toLocaleString("ar",{maximumFractionDigits:2})+" Kbps":Math.round(n).toLocaleString("ar")+" bps";};
  const sessionDurationLabel=(value:any)=>{const total=Math.max(0,Math.floor(Number(value)||0)),days=Math.floor(total/86400),hours=Math.floor(total%86400/3600),minutes=Math.floor(total%3600/60),seconds=total%60;return [days?`${days} يوم`:"",hours?`${hours} ساعة`:"",minutes?`${minutes} دقيقة`:"",`${seconds} ثانية`].filter(Boolean).join(" · ");};
- const pppoeSpeedMaximum=Math.max(0,...pppoeSpeedHistory.map(point=>Math.max(point.upload,point.download))),pppoeSpeedGraphRawMaximum=Math.max(1_000,pppoeSpeedMaximum*1.12),pppoeSpeedGraphPower=10**Math.floor(Math.log10(pppoeSpeedGraphRawMaximum)),pppoeSpeedGraphUnit=pppoeSpeedGraphRawMaximum/pppoeSpeedGraphPower,pppoeSpeedGraphMaximum=(pppoeSpeedGraphUnit<=1?1:pppoeSpeedGraphUnit<=2?2:pppoeSpeedGraphUnit<=5?5:10)*pppoeSpeedGraphPower,pppoeSpeedAxisUnit=pppoeSpeedGraphMaximum>=1_000_000?"Mbps":pppoeSpeedGraphMaximum>=1_000?"Kbps":"bps",pppoeSpeedAxisDivisor=pppoeSpeedAxisUnit==="Mbps"?1_000_000:pppoeSpeedAxisUnit==="Kbps"?1_000:1,pppoeSpeedAxisLabel=(fraction:number)=>((pppoeSpeedGraphMaximum*fraction)/pppoeSpeedAxisDivisor).toLocaleString("ar",{maximumFractionDigits:2});
+ const monitorIp=pppoeLiveTraffic.connected?pppoeSpeedLine?.framed_ip??"":"";
+ const monitorId=pppoeSpeedLine?.id;
+ const monitorKey=monitorId&&monitorIp?`${endpoint}/pppoe/lines/${monitorId}/applied-speed#${monitorIp}`:"";
+ useEffect(()=>{
+  if(!monitorKey)return;
+  const controller=new AbortController();
+  let live=true;
+  const refresh=async()=>{
+   setMonitorQueue(null);
+   try{
+    const response=await fetch(monitorKey.split("#")[0],{credentials:"include",cache:"no-store",signal:controller.signal});
+    if(!response.ok)return;
+    const data:SpeedReading=await response.json();
+    const matches=data.results.flatMap(device=>device.queues??[]).filter(queue=>queue.address===monitorIp);
+    if(!live||matches.length!==1||!matches[0].maxLimit)return;
+    const [up,down]=matches[0].maxLimit.split("/").map(queueRateBps);
+    if(up==null||down==null)return;
+    const burst=Math.max(0,...(matches[0].burstLimit??"").split("/").map(value=>queueRateBps(value)??0));
+    setMonitorQueue({key:monitorKey,upload:up,download:down,burst});
+   }catch{/* The measured traffic remains available if the queue cannot be read. */}
+  };
+  void refresh();
+  return()=>{live=false;controller.abort();};
+ },[monitorKey,monitorIp]);
+ const verifiedQueue=monitorQueue?.key===monitorKey?monitorQueue:null;
+ const historyWindowMs=120_000;
+ const recordedSpan=pppoeSpeedHistory.length>1?pppoeSpeedHistory[pppoeSpeedHistory.length-1].at-pppoeSpeedHistory[0].at:0;
+ const pppoeSpeedMaximum=Math.max(0,...pppoeSpeedHistory.map(point=>Math.max(point.upload,point.download)));
+ const queueMaximum=verifiedQueue?Math.max(verifiedQueue.upload,verifiedQueue.download,verifiedQueue.burst):0;
+ const profileMaximum=Math.max(Number(pppoeSpeedLine?.download_bps)||0,Number(pppoeSpeedLine?.upload_bps)||0);
+ const pppoeSpeedGraphRawMaximum=Math.max(1000,queueMaximum||profileMaximum,pppoeSpeedMaximum);
+ const pppoeSpeedGraphPower=10**Math.floor(Math.log10(pppoeSpeedGraphRawMaximum)),pppoeSpeedGraphUnit=pppoeSpeedGraphRawMaximum/pppoeSpeedGraphPower,pppoeSpeedGraphMaximum=(pppoeSpeedGraphUnit<=1?1:pppoeSpeedGraphUnit<=2?2:pppoeSpeedGraphUnit<=5?5:10)*pppoeSpeedGraphPower,pppoeSpeedAxisUnit=pppoeSpeedGraphMaximum>=1_000_000?"Mbps":pppoeSpeedGraphMaximum>=1_000?"Kbps":"bps",pppoeSpeedAxisDivisor=pppoeSpeedAxisUnit==="Mbps"?1_000_000:pppoeSpeedAxisUnit==="Kbps"?1_000:1,pppoeSpeedAxisLabel=(fraction:number)=>((pppoeSpeedGraphMaximum*fraction)/pppoeSpeedAxisDivisor).toLocaleString("ar",{maximumFractionDigits:2});
  const pppoeGraphLatest=pppoeSpeedHistory[pppoeSpeedHistory.length-1]?.at??0;
- const pppoeGraphX=(at:number)=>708-(pppoeGraphLatest-at)/60_000*684;
- const pppoeGraphY=(bps:number)=>178-bps/pppoeSpeedGraphMaximum*154;
+ const pppoeGraphX=(at:number)=>708-(pppoeGraphLatest-at)/historyWindowMs*684;
+ const pppoeGraphY=(bps:number)=>178-Math.min(1,bps/pppoeSpeedGraphMaximum)*154;
  const pppoeSpeedPath=(key:"upload"|"download")=>pppoeSpeedHistory.map((point,index)=>{
   const previous=pppoeSpeedHistory[index-1];
   const command=previous&&point.at-previous.at<=10_000?"L":"M";
@@ -1040,8 +1072,9 @@ export default function NetworkSubscribers({endpoint,basePath,networkName="",tab
  const pppoeBoostActive=Boolean(pppoeSpeedLine?.speed_boost_expires_at&&new Date(pppoeSpeedLine.speed_boost_expires_at).getTime()>Date.now());
  const pppoeAppliedUpload=Number(pppoeBoostActive?pppoeSpeedLine?.speed_boost_upload_bps:pppoeSpeedLine?.upload_bps)||0;
  const pppoeAppliedDownload=Number(pppoeBoostActive?pppoeSpeedLine?.speed_boost_download_bps:pppoeSpeedLine?.download_bps)||0;
+ const monitorLimitLabel=(applied:number|undefined,expected:number)=>applied===0?"بلا حد":applied!=null?bitRateLabel(applied):expected>0?bitRateLabel(expected):"غير متاح";
  const capturePppoeUsageReport=async()=>{
-  const line=pppoeSpeedLine;if(!line)return;
+  const line=pppoeSpeedLine;if(!line||recordedSpan<60_000||!pppoeLiveTraffic.connected)return;
   const reportCustomerName=(line.customer_name||`${detail?.first_name||""} ${detail?.last_name||""}`).trim();
   const capturedAt=new Date();
   const canvas=document.createElement("canvas");canvas.width=1200;canvas.height=900;
@@ -1063,24 +1096,44 @@ export default function NetworkSubscribers({endpoint,basePath,networkName="",tab
   rounded(1072,45,90,90,20,"#ffffff");ctx.strokeStyle="#d7e4f1";ctx.lineWidth=1;ctx.stroke();
   if(networkLogo&&networkLogo.naturalWidth>0&&networkLogo.naturalHeight>0){const scale=Math.min(78/networkLogo.naturalWidth,78/networkLogo.naturalHeight),w=networkLogo.naturalWidth*scale,h=networkLogo.naturalHeight*scale;ctx.drawImage(networkLogo,1117-w/2,90-h/2,w,h);}
   else{const initials=(networkName||"RL").trim().slice(0,2).toUpperCase();ctx.direction="ltr";ctx.textAlign="center";ctx.textBaseline="middle";ctx.font="700 27px Arial, sans-serif";ctx.fillStyle="#0758e9";ctx.fillText(initials,1117,90);}
-  const cards=[{label:"سرعة الرفع الآن",value:bitRateLabel(pppoeSpeedRate.upload)},{label:"سرعة التنزيل الآن",value:bitRateLabel(pppoeSpeedRate.download)},{label:"مدة الجلسة",value:Number(line.live_sessions)>0&&line.session_seconds!=null?sessionDurationLabel(line.session_seconds):"لا توجد جلسة نشطة"},{label:"حدود بروفايل الخدمة",value:`تنزيل ${bitRateLabel(pppoeAppliedDownload)} · رفع ${bitRateLabel(pppoeAppliedUpload)}`}];
+  const cards=[{label:"سرعة الرفع الآن",value:graphRateAvailable?bitRateLabel(pppoeSpeedRate.upload):"غير متاح"},{label:"سرعة التنزيل الآن",value:graphRateAvailable?bitRateLabel(pppoeSpeedRate.download):"غير متاح"},{label:"مدة الجلسة",value:Number(line.live_sessions)>0&&line.session_seconds!=null?sessionDurationLabel(line.session_seconds):"لا توجد جلسة نشطة"},{label:verifiedQueue?"السقف المقروء من MikroTik":"السقف المتوقع من البروفايل",value:`تنزيل ${monitorLimitLabel(verifiedQueue?.download,pppoeAppliedDownload)} · رفع ${monitorLimitLabel(verifiedQueue?.upload,pppoeAppliedUpload)}`}];
   cards.forEach((card,index)=>{const x=32+index*286;rounded(x,202,274,102,18,"#ffffff");write(card.label,x+250,236,14,"#64748b",false);write(card.value,x+250,270,index===3?15:19,"#17386d",true);});
   rounded(32,324,1136,354,22,"#ffffff");write("تغير السرعة منذ فتح القياس",1128,367,20,"#17386d",true);
-  const gx=142,gy=405,gw=968,gh=214,maximum=pppoeSpeedGraphMaximum,latest=pppoeSpeedHistory[pppoeSpeedHistory.length-1]?.at??Date.now(),windowStart=latest-60_000;
+  const gx=142,gy=405,gw=968,gh=214,maximum=pppoeSpeedGraphMaximum,latest=pppoeSpeedHistory[pppoeSpeedHistory.length-1]?.at??Date.now(),windowStart=latest-historyWindowMs;
   ctx.strokeStyle="#e2e8f0";ctx.lineWidth=1;ctx.font="500 13px Arial, sans-serif";ctx.fillStyle="#64748b";ctx.textAlign="right";
   for(let i=0;i<=4;i++){const y=gy+i*gh/4;ctx.beginPath();ctx.moveTo(gx,y);ctx.lineTo(gx+gw,y);ctx.stroke();ctx.fillText(pppoeSpeedAxisLabel(1-i/4),gx-12,y+4);}
   ctx.textAlign="center";ctx.font="500 12px Arial, sans-serif";ctx.fillStyle="#64748b";
-  [["60s",0],["45s",.25],["30s",.5],["15s",.75],["الآن",1]].forEach(([label,fraction])=>ctx.fillText(String(label),gx+gw*Number(fraction),gy+gh+24));
+  [["120s",0],["90s",.25],["60s",.5],["30s",.75],["الآن",1]].forEach(([label,fraction])=>ctx.fillText(String(label),gx+gw*Number(fraction),gy+gh+24));
   ctx.textAlign="left";ctx.fillText(pppoeSpeedAxisUnit,32,gy+5);
-  const drawPath=(key:"upload"|"download",color:string)=>{const points=pppoeSpeedHistory.filter(point=>point.at>=windowStart).map(point=>({x:gx+Math.min(1,Math.max(0,(point.at-windowStart)/60_000))*gw,y:gy+gh-Math.min(1,point[key]/maximum)*gh}));if(!points.length)return;ctx.beginPath();ctx.moveTo(points[0].x,points[0].y);for(let i=0;i<points.length-1;i++){const p0=points[Math.max(0,i-1)],p1=points[i],p2=points[i+1],p3=points[Math.min(points.length-1,i+2)];ctx.bezierCurveTo(p1.x+(p2.x-p0.x)/6,p1.y+(p2.y-p0.y)/6,p2.x-(p3.x-p1.x)/6,p2.y-(p3.y-p1.y)/6,p2.x,p2.y);}ctx.strokeStyle=color;ctx.lineWidth=4;ctx.lineJoin="round";ctx.lineCap="round";ctx.stroke();};
-  drawPath("download","#0891b2");drawPath("upload","#2563eb");
-  ctx.direction="rtl";ctx.textAlign="right";ctx.font="600 15px Arial, sans-serif";ctx.fillStyle="#2563eb";ctx.fillText("● رفع",1128,650);ctx.fillStyle="#0891b2";ctx.fillText("● تنزيل",1030,650);
+  ctx.save();
+  ctx.strokeStyle="#64748b";ctx.setLineDash([5,5]);
+  for(const limit of new Set([verifiedQueue?.upload,verifiedQueue?.download])){
+   if(!limit)continue;
+   const y=gy+gh-limit/maximum*gh;
+   ctx.beginPath();ctx.moveTo(gx,y);ctx.lineTo(gx+gw,y);ctx.stroke();
+  }
+  ctx.restore();
+  const drawPath=(key:"upload"|"download",color:string)=>{
+   ctx.beginPath();
+   for(const [index,point] of pppoeSpeedHistory.entries()){
+    const previous=pppoeSpeedHistory[index-1];
+    const x=gx+(point.at-windowStart)/historyWindowMs*gw;
+    const y=gy+gh-Math.min(1,point[key]/maximum)*gh;
+    if(!previous||point.at-previous.at>10_000)ctx.moveTo(x,y);
+    else ctx.lineTo(x,y);
+   }
+   ctx.strokeStyle=color;ctx.lineWidth=2.5;ctx.lineJoin="round";ctx.stroke();
+  };
+  drawPath("download","#0284c7");drawPath("upload","#8b5cf6");
+  write("● تنزيل",1128,650,15,"#0284c7",true);
+  write("● رفع",1030,650,15,"#8b5cf6",true);
   rounded(32,698,1136,166,22,"#ffffff");
   write("إجمالي الاستخدام",1128,738,17,"#64748b",true);
   write(`رفع الجلسة: ${bytesLabel(pppoeLiveTraffic.uploadBytes)}`,1128,785,20,"#17386d",true);
   write(`تنزيل الجلسة: ${bytesLabel(pppoeLiveTraffic.downloadBytes)}`,1128,824,20,"#17386d",true);
   write(`السيرفر: ${pppoeLiveTraffic.serverName||line.nas_name||"—"}`,520,785,16,"#475569",true);
-  write(`الحدود: رفع ${bitRateLabel(pppoeAppliedUpload)} · تنزيل ${bitRateLabel(pppoeAppliedDownload)}`,520,824,14,"#64748b",false);
+  write(`عنوان IP الحالي: ${monitorIp||"غير متاح"}`,520,824,16,"#475569",true);
+  write(`مدة السجل: ${Math.floor(recordedSpan/1000)} ثانية · حركة مرور مقاسة`,1128,852,14,"#64748b");
   canvas.toBlob(blob=>{if(!blob){setPppoeNoticeError("تعذر إنشاء صورة التقرير.");return;}const url=URL.createObjectURL(blob),anchor=document.createElement("a"),stamp=capturedAt.toISOString().replace(/[:.]/g,"-");anchor.href=url;anchor.download=`pppoe-usage-${line.username}-${stamp}.png`;document.body.appendChild(anchor);anchor.click();anchor.remove();window.setTimeout(()=>URL.revokeObjectURL(url),1500);setPppoeNoticeMessage("تم تنزيل صورة التقرير، ويمكنك إرسالها للزبون.");},"image/png");
  };
 
@@ -1523,15 +1576,19 @@ export default function NetworkSubscribers({endpoint,basePath,networkName="",tab
    {pppoeLiveTraffic.connected&&(<section aria-label="مخطط سرعة الاتصال" className="flex min-h-[250px] flex-1 flex-col gap-2 rounded-2xl border border-slate-200 bg-white p-3 dark:border-white/10 dark:bg-[#10243a]">
     <div className="flex flex-wrap items-center justify-between gap-2">
      <h3 className="flex items-center gap-2 text-sm font-semibold"><Activity aria-hidden="true" className="h-4 w-4 text-sky-600"/>حركة الخط</h3>
-     <span className="text-xs text-slate-500 dark:text-slate-300">آخر 60 ثانية · {pppoeSpeedAxisUnit}</span>
+     <span className="text-xs text-slate-500 dark:text-slate-300">سجل آخر دقيقتين · {pppoeSpeedAxisUnit}</span>
+    </div>
+    <div className="flex flex-wrap items-center gap-x-5 gap-y-2 border-b border-slate-100 pb-2 text-xs dark:border-white/10">
+     <span className="flex items-center gap-1.5"><Router className="h-4 w-4 text-sky-600" aria-hidden="true"/>عنوان IP الحالي <bdi>{monitorIp||"غير متاح"}</bdi></span>
+     <span className="flex items-center gap-1.5"><Gauge className="h-4 w-4 text-violet-600" aria-hidden="true"/>{verifiedQueue?"السقف المطبّق":"السقف المتوقع"} · <bdi>{monitorLimitLabel(verifiedQueue?.download,pppoeAppliedDownload)}</bdi> تنزيل · <bdi>{monitorLimitLabel(verifiedQueue?.upload,pppoeAppliedUpload)}</bdi> رفع</span>
     </div>
     <div className="relative min-h-[165px] flex-1">
-     <svg viewBox="0 0 780 200" preserveAspectRatio="none" role="img" aria-label="سرعة التنزيل والرفع خلال آخر 60 ثانية" className="absolute inset-0 h-full w-full"
+     <svg viewBox="0 0 780 200" preserveAspectRatio="none" role="img" aria-label="سرعة التنزيل والرفع خلال آخر دقيقتين" className="absolute inset-0 h-full w-full"
       onPointerMove={event=>{
        const rect=event.currentTarget.getBoundingClientRect();
        if(!rect.width||!pppoeSpeedHistory.length)return;
        const x=(event.clientX-rect.left)/rect.width*780;
-       const t=pppoeGraphLatest-(708-x)/684*60_000;
+       const t=pppoeGraphLatest-(708-x)/684*historyWindowMs;
        const point=pppoeSpeedHistory.reduce((closest,item)=>Math.abs(item.at-t)<Math.abs(closest.at-t)?item:closest);
        setPppoeGraphPoint(Math.abs(point.at-t)<=5_000?point.at:null);
       }} onPointerLeave={()=>setPppoeGraphPoint(null)}>
@@ -1540,11 +1597,14 @@ export default function NetworkSubscribers({endpoint,basePath,networkName="",tab
        return <g key={fraction}><line x1="24" x2="708" y1={y} y2={y} stroke="currentColor" vectorEffect="non-scaling-stroke" className="text-slate-200 dark:text-white/10"/>
         <text x="718" y={y+4} fontSize="12" direction="ltr" textAnchor="start" className="fill-slate-500 dark:fill-slate-300">{pppoeSpeedAxisLabel(fraction)}</text></g>;
       })}
+      {verifiedQueue&&[...new Set([verifiedQueue.download,verifiedQueue.upload])].filter(value=>value>0).map(value=><line key={value} x1="24" x2="708" y1={pppoeGraphY(value)} y2={pppoeGraphY(value)} stroke="#64748b" strokeDasharray="5 5" vectorEffect="non-scaling-stroke"/>)}
       <path d={pppoeSpeedPath("download")} fill="none" stroke="#0284c7" strokeWidth="1.8" strokeLinejoin="round" vectorEffect="non-scaling-stroke"/>
       <path d={pppoeSpeedPath("upload")} fill="none" stroke="#8b5cf6" strokeWidth="1.8" strokeLinejoin="round" vectorEffect="non-scaling-stroke"/>
       {selectedGraphPoint&&<line x1={pppoeGraphX(selectedGraphPoint.at)} x2={pppoeGraphX(selectedGraphPoint.at)} y1="24" y2="178" stroke="currentColor" strokeDasharray="3 4" vectorEffect="non-scaling-stroke" className="text-slate-500"/>}
      </svg>
     </div>
+    <div dir="ltr" className="flex justify-between pr-[9%] pl-[3%] text-[10px] text-slate-500 dark:text-slate-300"><span>−120s</span><span>−60s</span><span>الآن</span></div>
+    {recordedSpan<60_000&&<p className="text-center text-xs text-slate-500 dark:text-slate-300">تتوفر صورة التقرير بعد تسجيل دقيقة من القياس.</p>}
     <div className="flex flex-wrap items-center justify-center gap-x-6 gap-y-1 text-xs" aria-label="قراءات السرعة">
      <span className="flex items-center gap-1.5"><Download aria-hidden="true" className="h-4 w-4 text-sky-600"/>تنزيل <bdi className="font-semibold">{selectedGraphPoint?bitRateLabel(selectedGraphPoint.download):graphRateAvailable?bitRateLabel(pppoeSpeedRate.download):"غير متاح"}</bdi></span>
      <span className="flex items-center gap-1.5"><Upload aria-hidden="true" className="h-4 w-4 text-violet-600"/>رفع <bdi className="font-semibold">{selectedGraphPoint?bitRateLabel(selectedGraphPoint.upload):graphRateAvailable?bitRateLabel(pppoeSpeedRate.upload):"غير متاح"}</bdi></span>
