@@ -498,12 +498,12 @@ async function readPppoeAppliedQueues(api:RouterApi,username:string){
  }
  return {queues};
 }
-async function readPppoeLiveTraffic(api:RouterApi,username:string){
+async function readPppoeLiveTraffic(api:RouterApi,username:string,includePing:boolean){
  // Ask RouterOS for its version for diagnostics only. Capability checks below determine
  // the actual data path, so no release number is treated as a compatibility boundary.
  let routerosVersion='غير معروف';
- try{const [resource]=await api.command('/system/resource/print',{'.proplist':'version'});if(resource?.version)routerosVersion=String(resource.version).slice(0,80);}catch{/* Metadata permission is optional. */}
- const base='name,service,bytes,uptime,address,caller-id';
+ if(includePing)try{const [resource]=await api.command('/system/resource/print',{'.proplist':'version'});if(resource?.version)routerosVersion=String(resource.version).slice(0,80);}catch{/* Metadata permission is optional. */}
+ const base='.id,name,service,bytes,uptime,address,caller-id';
  const attempts=[
   {source:'routeros_api_ppp_stats',attrs:{'.proplist':base,stats:''}},
   {source:'routeros_api_ppp_bytes',attrs:{'.proplist':base}}
@@ -512,10 +512,13 @@ async function readPppoeLiveTraffic(api:RouterApi,username:string){
  let lastError:unknown;
  for(const attempt of attempts){
   try{
-   const rows=await api.command('/ppp/active/print',attempt.attrs);
+   const rows=await api.command('/ppp/active/print',attempt.attrs,['?name='+username]);
    sessions=rows.filter(row=>row.name===username&&String(row.service||'').toLowerCase()==='pppoe');
    if(!sessions.length)return {connected:false,uploadBytes:'0',downloadBytes:'0',sessionCount:0,sessionSeconds:0,routerosVersion,counterSource:attempt.source};
-   if(sessions.some(row=>/^\d+\/\d+$/.test(String(row.bytes||''))))return addPppoePing(api,buildPppoeTraffic(sessions,routerosVersion,attempt.source));
+   if(sessions.some(row=>/^\d+\/\d+$/.test(String(row.bytes||'')))){
+    const traffic=buildPppoeTraffic(sessions,routerosVersion,attempt.source);
+    return includePing?addPppoePing(api,traffic):traffic;
+   }
   }catch(error){lastError=error;}
  }
  // Compatibility path: obtain the live PPPoE interface and its byte counters using
@@ -581,7 +584,8 @@ async function readPppoeLiveTraffic(api:RouterApi,username:string){
    download+=tx;upload+=rx;hasCounters=true;
   }
   if(!hasCounters)throw new Error('NAS_PPP_ACTIVE_COUNTERS_UNAVAILABLE');
-  return addPppoePing(api,buildPppoeTraffic(sessions,routerosVersion,'routeros_api_pppoe_interface',upload,download));
+  const traffic=buildPppoeTraffic(sessions,routerosVersion,'routeros_api_pppoe_interface',upload,download);
+  return includePing?addPppoePing(api,traffic):traffic;
  }catch(error){if(error instanceof Error)throw error;throw new Error('NAS_PPP_ACTIVE_COUNTERS_UNAVAILABLE');}
 }
 function buildPppoeTraffic(sessions:any[],routerosVersion:string,counterSource:string,uploadValue?:bigint,downloadValue?:bigint){
@@ -591,7 +595,7 @@ function buildPppoeTraffic(sessions:any[],routerosVersion:string,counterSource:s
  }
  if(!sessions.length||uploadValue===undefined&&downloadValue===undefined&&sessions.every(session=>!/^\d+\/\d+$/.test(String(session.bytes||''))))throw new Error('NAS_PPP_ACTIVE_COUNTERS_UNAVAILABLE');
  const uptime=String(sessions[0].uptime||''),clock=uptime.match(/(?:^|d)(\d{1,3}):(\d{2}):(\d{2})$/),units=Array.from(uptime.matchAll(/(\d+)(w|d|h|m|s)/g));let sessionSeconds=clock?Number(clock[1])*3600+Number(clock[2])*60+Number(clock[3]):0;for(const match of units){const factor=match[2]==='w'?604800:match[2]==='d'?86400:match[2]==='h'?3600:match[2]==='m'?60:1;sessionSeconds+=Number(match[1])*factor;}
- return {connected:true,uploadBytes:upload.toString(),downloadBytes:download.toString(),sessionCount:sessions.length,sessionSeconds,uptime:uptime||null,framedIp:sessions[0].address||null,callingStation:sessions[0]['caller-id']||null,routerosVersion,counterSource};
+ return {connected:true,sampledAt:Date.now(),activeSessionId:sessions.map(session=>String(session['.id']??'')).filter(Boolean).sort().join(','),uploadBytes:upload.toString(),downloadBytes:download.toString(),sessionCount:sessions.length,sessionSeconds,uptime:uptime||null,framedIp:sessions[0].address||null,callingStation:sessions[0]['caller-id']||null,routerosVersion,counterSource};
 }
 type NasSessionAction={username:string;service:'ppp'|'hotspot';onLocated?:()=>void};
 
@@ -624,16 +628,16 @@ async function removeActiveNasSessions(api:RouterApi,action:NasSessionAction){
  if(removalFailure&&acknowledged===0)throw removalFailure;
  return {attempted:sessions.length,acknowledged,remaining:remaining.length};
 }
-export async function checkNetworkNasApi(central:PoolConnection,app:mysql.Connection,nasId:number,scope:any,monitorUsername?:string,sessionAction?:NasSessionAction,liveRead=false,queueRead=false){
+export async function checkNetworkNasApi(central:PoolConnection,app:mysql.Connection,nasId:number,scope:any,monitorUsername?:string,sessionAction?:NasSessionAction,liveRead=false,queueRead=false,includeMonitorPing=true){
  const key='nas-api:'+createHash('sha256').update([scope.tenant_id,scope.environment_id,scope.subscription_id,nasId].join(':')).digest('hex').slice(0,48);
  const [rows]:any=await central.query('SELECT GET_LOCK(?,?) acquired',[key,sessionAction?5:0]);
  if(!rows[0]?.acquired)fail('NAS_API_BUSY');
- try{return await checkNetworkNasApiLocked(central,app,nasId,scope,monitorUsername,sessionAction,liveRead,queueRead);}
+ try{return await checkNetworkNasApiLocked(central,app,nasId,scope,monitorUsername,sessionAction,liveRead,queueRead,includeMonitorPing);}
  finally{await central.query('SELECT RELEASE_LOCK(?)',[key]);}
 }
-async function checkNetworkNasApiLocked(central:PoolConnection,app:mysql.Connection,nasId:number,scope:any,monitorUsername?:string,sessionAction?:NasSessionAction,liveRead=false,queueRead=false){
+async function checkNetworkNasApiLocked(central:PoolConnection,app:mysql.Connection,nasId:number,scope:any,monitorUsername?:string,sessionAction?:NasSessionAction,liveRead=false,queueRead=false,includeMonitorPing=true){
  const snapshot=await readNetworkOvpn(app);assertNasResourceScope(snapshot,scope,nasId);
- if(snapshot.connectionMode==='direct')return checkDirectNasApi(central,app,nasId,scope,monitorUsername,sessionAction,liveRead,queueRead);
+ if(snapshot.connectionMode==='direct')return checkDirectNasApi(central,app,nasId,scope,monitorUsername,sessionAction,liveRead,queueRead,includeMonitorPing);
  const [rows]:any=await app.query("SELECT c.*,l.name,l.is_enabled,COALESCE(NULLIF(ns.radius_server_address,''),NULLIF(c.radius_server_address,'')) AS ping_radius_server_address,ns.timezone network_timezone,mc.username,mc.password_encrypted,ms.port,ms.is_enabled api_enabled FROM nas_ovpn_connections c JOIN lord_nas l ON l.id=c.nas_id LEFT JOIN network_settings ns ON ns.id=1 JOIN nas_management_credentials mc ON mc.lord_nas_id=l.id JOIN nas_management_services ms ON ms.lord_nas_id=l.id AND ms.service_type='api' WHERE c.nas_id=? AND l.archived_at IS NULL ORDER BY ms.id LIMIT 1",[nasId]);
  const row=rows[0];if(!row)fail('NAS_API_NOT_CONFIGURED');if(Number(row.is_enabled)!==1||Number(row.api_enabled)!==1)fail('NAS_API_DISABLED');
  const port=Number(row.port);if(!Number.isInteger(port)||port<1||port>65535)fail('NAS_API_PORT_INVALID');
@@ -748,7 +752,7 @@ async function checkNetworkNasApiLocked(central:PoolConnection,app:mysql.Connect
     stage='nas_api_login';
     api=await RouterApi.connect({host:gatewayReachability.targetAddress,port:relayPort,username:String(row.username),password:decryptProvisioningSecret(row.password_encrypted),secure:false});
     if(sessionAction){stage='disconnect_nas_active_session';const removed=await removeActiveNasSessions(api,sessionAction);relayOperationSucceeded=true;return {...removed,relayPort,sourceAddress,targetAddress:gatewayReachability.targetAddress,elapsedMs:tcp.elapsedMs,gatewayId:Number(tunnel.ovpn_gateway_id)};}
-    if(monitorUsername){stage='read_pppoe_live_traffic';const traffic=await (queueRead?readPppoeAppliedQueues(api,monitorUsername):readPppoeLiveTraffic(api,monitorUsername));relayOperationSucceeded=true;return {traffic,relayPort,sourceAddress,targetAddress:gatewayReachability.targetAddress,elapsedMs:tcp.elapsedMs,gatewayId:Number(tunnel.ovpn_gateway_id)};}
+    if(monitorUsername){stage='read_pppoe_live_traffic';const traffic=await (queueRead?readPppoeAppliedQueues(api,monitorUsername):readPppoeLiveTraffic(api,monitorUsername,includeMonitorPing));relayOperationSucceeded=true;return {traffic,relayPort,sourceAddress,targetAddress:gatewayReachability.targetAddress,elapsedMs:tcp.elapsedMs,gatewayId:Number(tunnel.ovpn_gateway_id)};}
     stage='read_nas_api_resources';
     const timezoneSync=liveRead?undefined:await syncNasTimezone(api,String(row.network_timezone||'Asia/Damascus'));const sample:any=liveRead?await readNasApiSample(api):await addRadiusServerPing(api,await readNasApiSample(api),row.ping_radius_server_address);if(timezoneSync)sample.timezoneSync=timezoneSync;
     relayOperationSucceeded=true;
@@ -893,7 +897,7 @@ async function directNasScript(app:mysql.Connection,nasId:number,scope:any){
  // One lexical scope is required when pasted into the RouterOS terminal.
  return '{\r\n'+lines.join('\r\n')+'\r\n}\r\n';
 }
-async function checkDirectNasApi(central:any,app:mysql.Connection,nasId:number,scope:any,monitorUsername?:string,sessionAction?:NasSessionAction,liveRead=false,queueRead=false){
+async function checkDirectNasApi(central:any,app:mysql.Connection,nasId:number,scope:any,monitorUsername?:string,sessionAction?:NasSessionAction,liveRead=false,queueRead=false,includeMonitorPing=true){
  const row=await directNasRow(app,nasId),port=Number(row.port);
  assertNasResourceScope(typeof row.configuration_snapshot==='string'?JSON.parse(row.configuration_snapshot):row.configuration_snapshot,scope,nasId);
  await reserveDirectNasEndpoint(central,scope,nasId,row.management_address,port);
@@ -903,7 +907,7 @@ async function checkDirectNasApi(central:any,app:mysql.Connection,nasId:number,s
   const tcp=await probeNasApiTcp(row.management_address,port);
   api=await RouterApi.connect({host:row.management_address,port,username:row.username,password:decryptProvisioningSecret(row.password_encrypted),secure:false});
   if(sessionAction)return {...await removeActiveNasSessions(api,sessionAction),transport:'direct' as const};
-  if(monitorUsername)return {traffic:await (queueRead?readPppoeAppliedQueues(api,monitorUsername):readPppoeLiveTraffic(api,monitorUsername)),sourceAddress:tcp.sourceAddress,targetAddress:tcp.targetAddress,elapsedMs:tcp.elapsedMs};
+  if(monitorUsername)return {traffic:await (queueRead?readPppoeAppliedQueues(api,monitorUsername):readPppoeLiveTraffic(api,monitorUsername,includeMonitorPing)),sourceAddress:tcp.sourceAddress,targetAddress:tcp.targetAddress,elapsedMs:tcp.elapsedMs};
   const timezoneSync=liveRead?undefined:await syncNasTimezone(api,String(row.timezone||'Asia/Damascus'));
   const sample:any=liveRead?await readNasApiSample(api):await addRadiusServerPing(api,await readNasApiSample(api),row.radius_server_address);if(timezoneSync)sample.timezoneSync=timezoneSync;
   await saveNasApiSample(app,nasId,port,sample,'direct');
