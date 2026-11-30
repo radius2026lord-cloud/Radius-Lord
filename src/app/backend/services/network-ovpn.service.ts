@@ -765,7 +765,7 @@ async function checkNetworkNasApiLocked(central:PoolConnection,app:mysql.Connect
     if(relayOperationSucceeded)try{await cleanupNasApiSourceNatTests(gatewayApi,sourceNatInput);}catch{console.warn('[nas-api-snat]',{environmentId:Number(scope.environment_id),nasId,code:'NAS_API_SNAT_TEST_CLEANUP_FAILED'});}
     if(relayRulesStarted){
      const operationStage=relayFailureStage||stage;
-     if(!sessionAction||relayFailureStage)try{relayRuleCounters=await readRelayCounters();}catch{/* Preserve the original failure; always attempt to remove relay rules. */}
+     if((!sessionAction&&!monitorUsername)||relayFailureStage)try{relayRuleCounters=await readRelayCounters();}catch{/* Preserve the original failure; always attempt to remove relay rules. */}
      await cleanup();
      // Cleanup uses stage for its own diagnostics; restore the failed operation
      // stage after successful cleanup so the UI/log identify where forwarding stopped.

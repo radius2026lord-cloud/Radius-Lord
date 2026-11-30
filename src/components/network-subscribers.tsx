@@ -401,12 +401,13 @@ export default function NetworkSubscribers({endpoint,basePath,networkName="",tab
   if(!pppoeSpeedLine||!pppoeSpeedLine.customer_id)return;
   let live=true;
   let nextPingAt=0;
+  let consecutiveFailures=0;
   const controller=new AbortController();
   runningMeasurement.current=null;setMeasurement(null);setMeasurementLeft(0);setTrafficSession(null);setReportFile(null);setReportError("");setWhatsappConfirm(false);speedSegment.current=0;pppoeGraphEndRef.current=0;pppoeSpeedSampleRef.current=null;setPppoeSpeedRate({upload:0,download:0});setPppoeSpeedHistory([]);setPppoeGraphPoint(null);setMonitorQueue(null);setPppoeLiveTraffic({uploadBytes:'0',downloadBytes:'0',checkedAt:'',lastSeen:null,connected:false,customerName:pppoeSpeedLine.customer_name||null,serverName:pppoeSpeedLine.nas_name||null,serverAddress:pppoeSpeedLine.nas_ip||null,pingMs:null,pingLoss:null,pingStatus:"offline",pingError:null,error:null});
   const read=async()=>{
    const includePing=Date.now()>=nextPingAt;
    if(includePing)nextPingAt=Date.now()+15_000;
-   try{const response=await fetch(`${endpoint}/subscribers/${pppoeSpeedLine.customer_id}/pppoe-lines/${pppoeSpeedLine.id}/traffic?ping=${includePing?"1":"0"}`,{credentials:"include",cache:"no-store",signal:controller.signal}),data=await response.json();if(!live)return;if(!response.ok)throw new Error(data.message||"تعذر قراءة حركة الخط من API.");const now=Date.now(),traffic=data.traffic,upload=Number(traffic?.uploadBytes||0),download=Number(traffic?.downloadBytes||0),previous=pppoeSpeedSampleRef.current;
+   try{const response=await fetch(`${endpoint}/subscribers/${pppoeSpeedLine.customer_id}/pppoe-lines/${pppoeSpeedLine.id}/traffic?ping=${includePing?"1":"0"}`,{credentials:"include",cache:"no-store",signal:controller.signal}),data=await response.json();if(!live)return;if(!response.ok)throw new Error(data.message||"تعذر قراءة حركة الخط من API.");consecutiveFailures=0;const now=Date.now(),traffic=data.traffic,upload=Number(traffic?.uploadBytes||0),download=Number(traffic?.downloadBytes||0),previous=pppoeSpeedSampleRef.current;
    pppoeGraphEndRef.current=now;
    const ip=String(traffic?.framedIp||data.session?.framedIp||"");
    const identity=[data.server?.address,traffic?.activeSessionId||data.session?.startedAt,ip,traffic?.sessionCount].join("|");
@@ -425,8 +426,17 @@ export default function NetworkSubscribers({endpoint,basePath,networkName="",tab
      else active.interrupted=true;
     }
    }
-   if(rateAvailable)setPppoeSpeedHistory(history=>[...history.filter(point=>point.at>=now-120_000),{at:now,segment,...nextRate}].slice(-121));}catch(error){if(live){pppoeGraphEndRef.current=Date.now();if(runningMeasurement.current)runningMeasurement.current.interrupted=true;pppoeSpeedSampleRef.current=null;setPppoeLiveTraffic(current=>({...current,error:error instanceof Error?error.message:"تعذر قراءة حركة الخط من API."}));}}};
-  let timer=0;const poll=async()=>{const started=performance.now();await read();if(live)timer=window.setTimeout(poll,Math.max(100,speedRefreshRef.current-(performance.now()-started)));};void poll();
+   if(rateAvailable)setPppoeSpeedHistory(history=>[...history.filter(point=>point.at>=now-120_000),{at:now,segment,...nextRate}].slice(-121));}catch(error){if(live){consecutiveFailures++;pppoeGraphEndRef.current=Date.now();if(runningMeasurement.current)runningMeasurement.current.interrupted=true;pppoeSpeedSampleRef.current=null;setPppoeLiveTraffic(current=>({...current,error:error instanceof Error?error.message:"تعذر قراءة حركة الخط من API."}));}}};
+  let timer=0;
+  const poll=async()=>{
+   const started=performance.now();
+   await read();
+   if(!live)return;
+   const interval=speedRefreshRef.current;
+   const retryDelay=consecutiveFailures?Math.min(5_000,1_000*2**Math.min(consecutiveFailures,3)):0;
+   timer=window.setTimeout(poll,Math.max(100,retryDelay,interval-(performance.now()-started)));
+  };
+  void poll();
   return()=>{live=false;window.clearTimeout(timer);controller.abort();pppoeSpeedSampleRef.current=null;};
  },[endpoint,pppoeSpeedLine?.customer_id,pppoeSpeedLine?.id]);
  useEffect(()=>{
@@ -1090,16 +1100,18 @@ export default function NetworkSubscribers({endpoint,basePath,networkName="",tab
  },[monitorKey,monitorIp]);
  const verifiedQueue=monitorQueue?.key===monitorKey?monitorQueue:null;
  const historyWindowMs=120_000;
- const pppoeSpeedMaximum=Math.max(0,...pppoeSpeedHistory.map(point=>Math.max(point.upload,point.download)));
- const queueMaximum=verifiedQueue?Math.max(verifiedQueue.upload,verifiedQueue.download,verifiedQueue.burstUpload??0,verifiedQueue.burstDownload??0):0;
- const profileMaximum=Math.max(Number(pppoeSpeedLine?.download_bps)||0,Number(pppoeSpeedLine?.upload_bps)||0);
- const pppoeSpeedGraphRawMaximum=Math.max(1000,queueMaximum||profileMaximum,pppoeSpeedMaximum);
- const pppoeSpeedGraphPower=10**Math.floor(Math.log10(pppoeSpeedGraphRawMaximum)),pppoeSpeedGraphUnit=pppoeSpeedGraphRawMaximum/pppoeSpeedGraphPower,pppoeSpeedGraphMaximum=(pppoeSpeedGraphUnit<=1?1:pppoeSpeedGraphUnit<=2?2:pppoeSpeedGraphUnit<=5?5:10)*pppoeSpeedGraphPower,pppoeSpeedAxisUnit=pppoeSpeedGraphMaximum>=1_000_000?"Mbps":pppoeSpeedGraphMaximum>=1_000?"Kbps":"bps",pppoeSpeedAxisDivisor=pppoeSpeedAxisUnit==="Mbps"?1_000_000:pppoeSpeedAxisUnit==="Kbps"?1_000:1,pppoeSpeedAxisLabel=(fraction:number)=>((pppoeSpeedGraphMaximum*fraction)/pppoeSpeedAxisDivisor).toLocaleString("ar",{maximumFractionDigits:2});
  const pppoeGraphLatest=pppoeSpeedHistory[pppoeSpeedHistory.length-1]?.at??0;
  const pppoeGraphEnd=Math.max(pppoeGraphLatest,pppoeGraphEndRef.current);
+ const visibleSpeedHistory=pppoeSpeedHistory.filter(point=>point.at>=pppoeGraphEnd-historyWindowMs);
+ const pppoeSpeedGraphRawMaximum=Math.max(100,...visibleSpeedHistory.map(point=>Math.max(point.upload,point.download)));
+ const pppoeSpeedGraphPower=10**Math.floor(Math.log10(pppoeSpeedGraphRawMaximum));
+ const pppoeSpeedGraphUnit=pppoeSpeedGraphRawMaximum/pppoeSpeedGraphPower;
+ const pppoeSpeedGraphMaximum=(pppoeSpeedGraphUnit<=1?1:pppoeSpeedGraphUnit<=2?2:pppoeSpeedGraphUnit<=5?5:10)*pppoeSpeedGraphPower;
+ const pppoeSpeedAxisUnit=pppoeSpeedGraphMaximum>=1_000_000?"Mbps":pppoeSpeedGraphMaximum>=1_000?"Kbps":"bps";
+ const pppoeSpeedAxisDivisor=pppoeSpeedAxisUnit==="Mbps"?1_000_000:pppoeSpeedAxisUnit==="Kbps"?1_000:1;
+ const pppoeSpeedAxisLabel=(fraction:number)=>((pppoeSpeedGraphMaximum*fraction)/pppoeSpeedAxisDivisor).toLocaleString("ar",{maximumFractionDigits:2});
  const pppoeGraphX=(at:number)=>708-(pppoeGraphEnd-at)/historyWindowMs*684;
  const pppoeGraphY=(bps:number)=>178-Math.min(1,bps/pppoeSpeedGraphMaximum)*154;
- const visibleSpeedHistory=pppoeSpeedHistory.filter(point=>point.at>=pppoeGraphEnd-historyWindowMs);
  const pppoeSpeedPath=(key:"upload"|"download")=>visibleSpeedHistory.map((point,index)=>{
   const previous=visibleSpeedHistory[index-1];
   const command=previous&&point.segment===previous.segment?"L":"M";
@@ -1714,7 +1726,7 @@ export default function NetworkSubscribers({endpoint,basePath,networkName="",tab
     <div className="flex flex-wrap items-center justify-between gap-2">
      <h3 className="flex items-center gap-2 text-sm font-semibold"><Activity aria-hidden="true" className="h-4 w-4 text-sky-600"/>حركة الخط</h3>
      <div className="flex flex-wrap items-center gap-3">
-      <span className="text-xs text-slate-500 dark:text-slate-300">آخر دقيقتين · {pppoeSpeedAxisUnit}</span>
+      <span className="text-xs text-slate-500 dark:text-slate-300">آخر دقيقتين · مقياس تلقائي ({pppoeSpeedAxisUnit})</span>
       <div className="flex items-center gap-2 text-xs">
        <span>فترة التحديث</span>
        <ProjectDropdown compact icon={RefreshCw} className="min-w-[130px]" value={String(speedRefresh)}
@@ -1740,7 +1752,7 @@ export default function NetworkSubscribers({endpoint,basePath,networkName="",tab
        const y=pppoeGraphY(pppoeSpeedGraphMaximum*fraction);
        return <line key={fraction} x1="24" x2="708" y1={y} y2={y} stroke="currentColor" vectorEffect="non-scaling-stroke" className="text-slate-200 dark:text-white/10"/>;
       })}
-      {verifiedQueue&&[...new Set([verifiedQueue.download,verifiedQueue.upload])].filter(value=>value>0).map(value=><line key={value} x1="24" x2="708" y1={pppoeGraphY(value)} y2={pppoeGraphY(value)} stroke="#64748b" strokeDasharray="5 5" vectorEffect="non-scaling-stroke"/>)}
+      {verifiedQueue&&[...new Set([verifiedQueue.download,verifiedQueue.upload])].filter(value=>value>0&&value<=pppoeSpeedGraphMaximum).map(value=><line key={value} x1="24" x2="708" y1={pppoeGraphY(value)} y2={pppoeGraphY(value)} stroke="#64748b" strokeDasharray="5 5" vectorEffect="non-scaling-stroke"/>)}
       <path d={pppoeSpeedPath("download")} fill="none" stroke="#0284c7" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" vectorEffect="non-scaling-stroke"/>
       <path d={pppoeSpeedPath("upload")} fill="none" stroke="#8b5cf6" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" vectorEffect="non-scaling-stroke"/>
       {visibleSpeedHistory.map((point,index)=>point.segment!==visibleSpeedHistory[index-1]?.segment&&point.segment!==visibleSpeedHistory[index+1]?.segment&&<g key={point.at}>
