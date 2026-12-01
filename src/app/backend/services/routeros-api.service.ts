@@ -23,6 +23,9 @@ export class RouterApi {
   });
   try {await api.command('/login',{name:config.username,password:config.password});return api;} catch {api.close();throw new Error('فشل تسجيل الدخول إلى API. تحقق من بيانات الدخول والصلاحيات.');}
  }
+ get isOpen(){return !this.closed&&!this.socket.destroyed;}
+ get localAddress(){return this.socket.localAddress??'';}
+ enableKeepAlive(){this.socket.setKeepAlive(true,15_000);}
  private fail(e:Error){if(this.pending){clearTimeout(this.pending.timer);this.pending.reject(e);this.pending=undefined;}}
  private receive(data:Buffer){
   this.buffer=Buffer.concat([this.buffer,data]);

@@ -628,6 +628,64 @@ async function removeActiveNasSessions(api:RouterApi,action:NasSessionAction){
  if(removalFailure&&acknowledged===0)throw removalFailure;
  return {attempted:sessions.length,acknowledged,remaining:remaining.length};
 }
+// Explicit per-device rollout: environment:NAS:CHR:API-SSL port.
+function routedOvpnApiPort(environmentId:number,nasId:number,gatewayId:number){
+ const parts=(process.env.NAS_OVPN_ROUTED_API??'').split(':');
+ if(parts.length!==4||parts.slice(0,3).join(':')!==[environmentId,nasId,gatewayId].join(':'))return 0;
+ const port=Number(parts[3]);
+ return Number.isInteger(port)&&port>0&&port<=65535?port:0;
+}
+
+const routedOvpnSessions=new Map<string,{api:RouterApi;identity:string;elapsedMs:number}>();
+
+function routedOvpnSessionKey(scope:any,nasId:number,gatewayId:number){
+ return [scope.tenant_id,scope.environment_id,scope.subscription_id,nasId,gatewayId].join(':');
+}
+
+function closeRoutedOvpnSession(key:string){
+ routedOvpnSessions.get(key)?.api.close();
+ routedOvpnSessions.delete(key);
+}
+
+async function checkRoutedOvpnApi(central:PoolConnection,app:mysql.Connection,scope:any,nasId:number,tunnel:any,row:any,port:number,monitorUsername:string|undefined,liveRead:boolean,queueRead:boolean,includeMonitorPing:boolean){
+ const gatewayId=Number(tunnel.ovpn_gateway_id),key=routedOvpnSessionKey(scope,nasId,gatewayId);
+ const host=String(tunnel.tunnel_address);
+ const identity=createHash('sha256').update(JSON.stringify([tunnel.id,tunnel.tunnel_username,host,port,row.username,row.password_encrypted])).digest('hex');
+ let session=routedOvpnSessions.get(key);
+ if(session?.identity!==identity||!session?.api.isOpen){
+  closeRoutedOvpnSession(key);
+  const connected=await withGateway(central,gatewayId,async gatewayApi=>{
+   const active=await gatewayApi.command('/ppp/active/print',{'.proplist':'name,address,service'});
+   const matching=active.filter(entry=>entry.address===host);
+   return matching.length===1&&matching[0].name===tunnel.tunnel_username&&matching[0].service==='ovpn';
+  });
+  if(!connected)fail('NAS_OVPN_TUNNEL_NOT_CONNECTED');
+  const startedAt=Date.now();
+  const password=decryptProvisioningSecret(row.password_encrypted);
+  const api=await RouterApi.connect({host,port,username:String(row.username),password,secure:true}).catch(error=>{
+   if(error instanceof Error&&error.message.startsWith('فشل تسجيل الدخول'))fail('NAS_API_LOGIN_FAILED');
+   return fail('NAS_API_ROUTED_TLS_FAILED');
+  });
+  api.enableKeepAlive();
+  session={api,identity,elapsedMs:Date.now()-startedAt};
+  routedOvpnSessions.set(key,session);
+ }
+ const api=session.api;
+ const connection={sourceAddress:api.localAddress,targetAddress:host,elapsedMs:session.elapsedMs,transport:'ovpn_routed' as const,gatewayId,login:'ok' as const};
+ try{
+  if(monitorUsername){
+   const traffic=await (queueRead?readPppoeAppliedQueues(api,monitorUsername):readPppoeLiveTraffic(api,monitorUsername,includeMonitorPing));
+   return {apiPort:port,checkedAt:new Date().toISOString(),traffic,connection};
+  }
+  const sample=liveRead?await readNasApiSample(api):await addRadiusServerPing(api,await readNasApiSample(api),row.ping_radius_server_address);
+  await saveNasApiSample(app,nasId,port,sample,connection.transport,gatewayId);
+  return {apiPort:port,checkedAt:sample.receivedAt,metrics:sample,connection};
+ }catch(error){
+  closeRoutedOvpnSession(key);
+  throw error;
+ }
+}
+
 export async function checkNetworkNasApi(central:PoolConnection,app:mysql.Connection,nasId:number,scope:any,monitorUsername?:string,sessionAction?:NasSessionAction,liveRead=false,queueRead=false,includeMonitorPing=true){
  const key='nas-api:'+createHash('sha256').update([scope.tenant_id,scope.environment_id,scope.subscription_id,nasId].join(':')).digest('hex').slice(0,48);
  const [rows]:any=await central.query('SELECT GET_LOCK(?,?) acquired',[key,sessionAction?5:0]);
@@ -648,6 +706,9 @@ async function checkNetworkNasApiLocked(central:PoolConnection,app:mysql.Connect
  const gatewaySettings=typeof tunnel.settings_json==='string'?JSON.parse(tunnel.settings_json):tunnel.settings_json;
  if(Number(tunnel.ovpn_gateway_id)!==Number(c.gatewayId)||gatewaySettings.server_tunnel_address!==c.serverAddress||tunnel.tunnel_address!==row.tunnel_address||tunnel.tunnel_username!==row.tunnel_username)fail('NAS_CENTRAL_TUNNEL_MISMATCH');
  if(!isIpv4(String(c.serverAddress||''))||!isIpv4(String(tunnel.tunnel_address||'')))fail('NAS_OVPN_SERVER_ADDRESS_INVALID');
+ const routedPort=routedOvpnApiPort(Number(scope.environment_id),nasId,Number(tunnel.ovpn_gateway_id));
+ // Subscriber disconnect retains the established control path.
+ if(routedPort&&!sessionAction)return checkRoutedOvpnApi(central,app,scope,nasId,tunnel,row,routedPort,monitorUsername,liveRead,queueRead,includeMonitorPing);
  const resourceName=nasLicenseName(await nasLicensePrefix(central,Number(scope.environment_id)),nasId),relayMarkers=nasRelayTags(Number(scope.environment_id),nasId,resourceName),marker=relayMarkers[0];
  let managedSourceNat:Awaited<ReturnType<typeof ensureNasApiSourceNat>>|undefined;
  let tcp:{sourceAddress:string;targetAddress:string;elapsedMs:number}|undefined,api:RouterApi|undefined,relayTargetPort=0,stage='gateway_api_connect',relaySourceAddress='',relayGatewayAddress='',relayOvpnInterface='';
@@ -797,6 +858,7 @@ export async function refreshNasLinks(central:PoolConnection,app:mysql.Connectio
   for(const t of rows){
    if(!t.tenant_nas_id)continue;
    const connected=active.some(r=>r.name===t.tunnel_username&&r.address===t.tunnel_address&&r.service==='ovpn');
+   if(!connected)closeRoutedOvpnSession(routedOvpnSessionKey(scope,Number(t.tenant_nas_id),Number(t.ovpn_gateway_id)));
    const wasConnected=String(t.status)==='connected';
    const nextStatus=connected?'connected':t.last_seen_at?'disconnected':'awaiting_link';
    if(connected!==wasConnected&&(connected||wasConnected)){
