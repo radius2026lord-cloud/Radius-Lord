@@ -353,6 +353,7 @@ export async function readNetworkSubscriberDetail(scope:any,value:any,options:{i
    FROM customers c LEFT JOIN managers m ON m.id=c.manager_id
    WHERE c.id=? AND c.archived_at IS NULL ${principal?'':'AND c.manager_id=?'} LIMIT 1`,principal?[id]:[id,managerId]);
   const customer=customers[0];if(!customer)throw new Error('SUBSCRIBER_NOT_FOUND');
+  const canViewActivity=options.includeActivity!==false&&(principal||access.permissions.includes('activity.view'));
   const [[pppoe],[hotspot]]:any=await Promise.all([
    app.query(`SELECT p.id,r.current_username username,p.line_name,p.simultaneous_sessions_override,
     JSON_UNQUOTE(JSON_EXTRACT(sp.effective_service_snapshot,'$.simultaneous_sessions')) profile_sessions,
@@ -375,6 +376,17 @@ export async function readNetworkSubscriberDetail(scope:any,value:any,options:{i
     (SELECT ra.framedipaddress FROM radacct ra WHERE ra.username=r.current_username AND ${liveAccountingSession('ra')} ORDER BY ra.acctupdatetime DESC,ra.radacctid DESC LIMIT 1) framed_ip,
     (SELECT ra.callingstationid FROM radacct ra WHERE ra.username=r.current_username AND ${liveAccountingSession('ra')} ORDER BY ra.acctupdatetime DESC,ra.radacctid DESC LIMIT 1) calling_station,
     (SELECT ra.nasipaddress FROM radacct ra WHERE ra.username=r.current_username AND ${liveAccountingSession('ra')} ORDER BY ra.acctupdatetime DESC,ra.radacctid DESC LIMIT 1) nas_ip
+    ${canViewActivity?`,
+    (SELECT JSON_OBJECT('reply',pa.reply,'at',DATE_FORMAT(pa.authdate,'%Y-%m-%dT%H:%i:%sZ'))
+     FROM radpostauth pa WHERE pa.username=r.current_username
+     ORDER BY pa.authdate DESC,pa.id DESC LIMIT 1) last_radius_auth,
+    (SELECT JSON_OBJECT('at',DATE_FORMAT(COALESCE(ra.acctstoptime,ra.acctupdatetime,ra.acctstarttime),'%Y-%m-%dT%H:%i:%sZ'),
+      'ip',NULLIF(ra.framedipaddress,''),'nasIp',NULLIF(ra.nasipaddress,''),'nasName',
+      (SELECT l.name FROM nas n JOIN lord_nas l ON l.radius_nas_id=n.id WHERE n.nasname=ra.nasipaddress AND l.archived_at IS NULL ORDER BY l.id LIMIT 1),
+      'status',CASE WHEN ra.acctstoptime IS NOT NULL THEN 'closed' WHEN ${liveAccountingSession('ra')} THEN 'live' ELSE 'stale' END,
+      'terminateCause',NULLIF(ra.acctterminatecause,''))
+     FROM radacct ra WHERE ra.username=r.current_username
+     ORDER BY COALESCE(ra.acctstoptime,ra.acctupdatetime,ra.acctstarttime) DESC,ra.radacctid DESC LIMIT 1) last_radius_accounting`:""}
     FROM pppoe_accounts p JOIN radius_identities r ON r.id=p.radius_identity_id
     LEFT JOIN network_equipment_devices ed ON ed.id=p.station_device_id
     LEFT JOIN service_types st ON st.id=p.service_type_id
@@ -407,8 +419,10 @@ export async function readNetworkSubscriberDetail(scope:any,value:any,options:{i
     LEFT JOIN hotspot_period_usage u ON u.period_id=sp.id
     WHERE sc.customer_id=? AND a.archived_at IS NULL AND a.status='enabled' ORDER BY a.id DESC`,[id])
   ]);
-  const accounts=[...pppoe.map((x:any)=>({...x,kind:'pppoe',incomplete_fields:[!customer.phone?'phone':null,!x.address?'address':null,!x.service_type_name?'connection_type':null].filter(Boolean),documentation_missing:Number(customer.identity_verified)!==1})),...hotspot.map((x:any)=>({...x,kind:'hotspot',incomplete_fields:[],documentation_missing:Number(customer.identity_verified)!==1}))];
-  const canViewActivity=options.includeActivity!==false&&(principal||access.permissions.includes('activity.view'));
+  const decodeRadiusRecord=(value:unknown)=>typeof value==='string'?JSON.parse(value):value??null;
+  const accounts=[...pppoe.map((x:any)=>({...x,
+   ...(canViewActivity?{last_radius_auth:decodeRadiusRecord(x.last_radius_auth),last_radius_accounting:decodeRadiusRecord(x.last_radius_accounting)}:{}),
+   kind:'pppoe',incomplete_fields:[!customer.phone?'phone':null,!x.address?'address':null,!x.service_type_name?'connection_type':null].filter(Boolean),documentation_missing:Number(customer.identity_verified)!==1})),...hotspot.map((x:any)=>({...x,kind:'hotspot',incomplete_fields:[],documentation_missing:Number(customer.identity_verified)!==1}))];
   let activity:any[]=[],sessions:any[]=[],authAttempts:any[]=[],activityHasMore=false;
   const activityPageSize=100,activityOffset=Math.min(1000000,Math.max(0,Math.floor(Number(options.activityOffset)||0)));
   if(canViewActivity){
