@@ -628,7 +628,7 @@ async function removeActiveNasSessions(api:RouterApi,action:NasSessionAction){
  if(removalFailure&&acknowledged===0)throw removalFailure;
  return {attempted:sessions.length,acknowledged,remaining:remaining.length};
 }
-// Explicit per-device rollout: environment:NAS:CHR:API-SSL port.
+// Explicit per-device rollout: environment:NAS:CHR:RouterOS API port.
 function routedOvpnApiPort(environmentId:number,nasId:number,gatewayId:number){
  const parts=(process.env.NAS_OVPN_ROUTED_API??'').split(':');
  if(parts.length!==4||parts.slice(0,3).join(':')!==[environmentId,nasId,gatewayId].join(':'))return 0;
@@ -650,6 +650,7 @@ function closeRoutedOvpnSession(key:string){
 async function checkRoutedOvpnApi(central:PoolConnection,app:mysql.Connection,scope:any,nasId:number,tunnel:any,row:any,port:number,monitorUsername:string|undefined,liveRead:boolean,queueRead:boolean,includeMonitorPing:boolean){
  const gatewayId=Number(tunnel.ovpn_gateway_id),key=routedOvpnSessionKey(scope,nasId,gatewayId);
  const host=String(tunnel.tunnel_address);
+ if(!isPrivateIpv4(host))fail('NAS_API_ROUTED_PRIVATE_ADDRESS_REQUIRED');
  const identity=createHash('sha256').update(JSON.stringify([tunnel.id,tunnel.tunnel_username,host,port,row.username,row.password_encrypted])).digest('hex');
  let session=routedOvpnSessions.get(key);
  if(session?.identity!==identity||!session?.api.isOpen){
@@ -662,9 +663,9 @@ async function checkRoutedOvpnApi(central:PoolConnection,app:mysql.Connection,sc
   if(!connected)fail('NAS_OVPN_TUNNEL_NOT_CONNECTED');
   const startedAt=Date.now();
   const password=decryptProvisioningSecret(row.password_encrypted);
-  const api=await RouterApi.connect({host,port,username:String(row.username),password,secure:true}).catch(error=>{
+  const api=await RouterApi.connect({host,port,username:String(row.username),password,secure:false}).catch(error=>{
    if(error instanceof Error&&error.message.startsWith('فشل تسجيل الدخول'))fail('NAS_API_LOGIN_FAILED');
-   return fail('NAS_API_ROUTED_TLS_FAILED');
+   return fail('NAS_API_ROUTED_TCP_FAILED');
   });
   api.enableKeepAlive();
   session={api,identity,elapsedMs:Date.now()-startedAt};
@@ -708,7 +709,10 @@ async function checkNetworkNasApiLocked(central:PoolConnection,app:mysql.Connect
  if(!isIpv4(String(c.serverAddress||''))||!isIpv4(String(tunnel.tunnel_address||'')))fail('NAS_OVPN_SERVER_ADDRESS_INVALID');
  const routedPort=routedOvpnApiPort(Number(scope.environment_id),nasId,Number(tunnel.ovpn_gateway_id));
  // Subscriber disconnect retains the established control path.
- if(routedPort&&!sessionAction)return checkRoutedOvpnApi(central,app,scope,nasId,tunnel,row,routedPort,monitorUsername,liveRead,queueRead,includeMonitorPing);
+ if(routedPort&&!sessionAction){
+  if(routedPort!==port)fail('NAS_API_ROUTED_PORT_MISMATCH');
+  return checkRoutedOvpnApi(central,app,scope,nasId,tunnel,row,port,monitorUsername,liveRead,queueRead,includeMonitorPing);
+ }
  const resourceName=nasLicenseName(await nasLicensePrefix(central,Number(scope.environment_id)),nasId),relayMarkers=nasRelayTags(Number(scope.environment_id),nasId,resourceName),marker=relayMarkers[0];
  let managedSourceNat:Awaited<ReturnType<typeof ensureNasApiSourceNat>>|undefined;
  let tcp:{sourceAddress:string;targetAddress:string;elapsedMs:number}|undefined,api:RouterApi|undefined,relayTargetPort=0,stage='gateway_api_connect',relaySourceAddress='',relayGatewayAddress='',relayOvpnInterface='';
