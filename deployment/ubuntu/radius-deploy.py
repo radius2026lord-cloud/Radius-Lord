@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Git receiver and serial release worker for Radius Lord."""
+import contextlib
 import fcntl
 import json
 import os
@@ -253,6 +254,74 @@ def rotate_release_backups(root, newest, log):
             print(f"Removed old deployment backup: {path.name}", file=output)
 
 
+RELEASE_KEEP = 3
+RELEASE_TERMINAL = {"succeeded", "failed", "failed_rolled_back"}
+
+
+def release_cleanup_plan(root):
+    releases = (root / "releases").resolve(strict=True)
+    current = root / "current"
+    if not current.is_symlink():
+        raise RuntimeError("The active release symlink is missing.")
+    active = current.resolve(strict=True)
+    if active.parent != releases or not active.is_dir() or not VERSION.fullmatch(active.name):
+        raise RuntimeError("Cannot identify the active release directory.")
+
+    receipts = {}
+    for path in (root / "status").glob("*.json"):
+        if not VERSION.fullmatch(path.stem):
+            continue
+        receipt = json.loads(path.read_text())
+        if receipt.get("version") != path.stem:
+            raise RuntimeError(f"Invalid release receipt: {path.name}")
+        status = receipt.get("status")
+        if status not in RELEASE_TERMINAL | {"queued"}:
+            raise RuntimeError(f"Release cleanup blocked by {path.stem}: {status}")
+        receipts[path.stem] = status
+    if receipts.get(active.name) != "succeeded":
+        raise RuntimeError("The active release has no successful receipt.")
+
+    def version_key(path):
+        return tuple(map(int, VERSION.fullmatch(path.name).groups()))
+
+    older = sorted(
+        (path for path in releases.iterdir()
+         if VERSION.fullmatch(path.name) and not path.is_symlink()
+         and path.is_dir() and not path.is_mount()
+         and version_key(path) < version_key(active)),
+        key=version_key, reverse=True,
+    )
+    keep = {active, *[path for path in older if receipts.get(path.name) == "succeeded"][:RELEASE_KEEP - 1]}
+    candidates = [path for path in reversed(older)
+                  if path not in keep and receipts.get(path.name) in RELEASE_TERMINAL]
+    return sorted(keep, key=version_key, reverse=True), candidates
+
+
+def cleanup_release_directories(root, apply=False):
+    keep, candidates = release_cleanup_plan(root)
+    for path in keep:
+        print(f"Keep release directory: {path.name}", flush=True)
+    for path in candidates:
+        if not apply:
+            print(f"Would remove release directory: {path.name}", flush=True)
+            continue
+        if any((path / relative).is_mount() for relative in (".next", "node_modules", "src/app/backend/uploads")
+               if not (path / relative).is_symlink()):
+            print(f"Skipped mounted release directory: {path.name}", flush=True)
+            continue
+        shutil.rmtree(path)
+        print(f"Removed old release directory: {path.name}", flush=True)
+
+
+def manual_release_cleanup(apply=False):
+    root = root_path()
+    with (root / "deployment.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if any((root / "queue").glob("*.json")):
+            raise RuntimeError("Deployment queue is not empty.")
+        cleanup_release_directories(root, apply)
+
+
 def deploy(data):
     cfg = config()
     root = pathlib.Path(cfg["root"])
@@ -332,8 +401,15 @@ def deploy(data):
         if backup.get("verified") is not True or not backup.get("backupId"):
             raise RuntimeError("A verified backup receipt is required.")
         state["backupId"] = backup["backupId"]
-        atomic(status_path, state)
         newest_backup = release_backup_path(root, state["backupId"], version)
+        if newest_backup is not None:
+            stamp = state["backupId"].split("-", 1)[0]
+            state["backupName"] = newest_backup.name
+            state["backupCreatedAt"] = time.strftime(
+                "%Y-%m-%dT%H:%M:%SZ", time.strptime(stamp, "%Y%m%dT%H%M%SZ"))
+            with log.open("a") as output:
+                print(f"Verified deployment backup: {state['backupName']} ({state['backupCreatedAt']})", file=output)
+        atomic(status_path, state)
         if newest_backup is not None:
             try:
                 rotate_release_backups(root, newest_backup, log)
@@ -409,6 +485,15 @@ def deploy(data):
         else:
             stage("failed")
 
+    else:
+        try:
+            with log.open("a") as output:
+                with contextlib.redirect_stdout(output):
+                    cleanup_release_directories(root, apply=True)
+        except (OSError, ValueError, RuntimeError) as error:
+            with log.open("a") as output:
+                print(f"Release directory retention stopped: {error}", file=output)
+
 
 def worker():
     root = root_path()
@@ -460,6 +545,8 @@ if __name__ == "__main__":
             receive(False)
         elif action == "worker":
             worker()
+        elif action in ("prune-releases", "prune-releases-apply"):
+            manual_release_cleanup(apply=action == "prune-releases-apply")
         elif action == "inspect":
             print(json.dumps(inspect(), ensure_ascii=False))
         elif action == "status":
