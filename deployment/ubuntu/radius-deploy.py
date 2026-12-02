@@ -192,6 +192,67 @@ def verify_release(cfg, data):
     return False
 
 
+# The deployment hook snapshots the whole host. Other backup types have their
+# own stores and policies.
+RELEASE_BACKUP = re.compile(r"[0-9]{8}T[0-9]{6}Z-v[0-9]+\.[0-9]+\.[0-9]+")
+RELEASE_BACKUP_KEEP = 3
+
+
+def release_backup_path(root, backup_id, version):
+    if not isinstance(backup_id, str) or not RELEASE_BACKUP.fullmatch(backup_id):
+        return None
+    if not backup_id.endswith("-" + version):
+        return None
+    path = root / "shared" / "backups" / (backup_id + ".sql.gz")
+    return path if not path.is_symlink() and path.is_file() else None
+
+
+def release_backups(root):
+    copies = {}
+    for receipt in (root / "status").glob("*.json"):
+        if not VERSION.fullmatch(receipt.stem):
+            continue
+        state = json.loads(receipt.read_text())
+        if state.get("version") != receipt.stem:
+            continue
+        path = release_backup_path(root, state.get("backupId"), receipt.stem)
+        if path is not None:
+            copies[path] = path.stat().st_size
+    return sorted(copies.items(), key=lambda copy: copy[0].name)
+
+
+def check_release_backup_space(root, log):
+    copies = release_backups(root)
+    if not copies:
+        return
+    free = shutil.disk_usage(copies[0][0].parent).free
+    estimate = max(size for _, size in copies[-RELEASE_BACKUP_KEEP:])
+    if free < estimate:
+        oldest, size = copies[0]
+        message = (f"Insufficient backup space: {free} bytes free; "
+                   f"{estimate} bytes estimated from recent backups. "
+                   f"Oldest deployment backup: {oldest.name} ({size} bytes).")
+        with log.open("a") as output:
+            print(message, file=output)
+        raise RuntimeError(message)
+
+
+def rotate_release_backups(root, newest, log):
+    copies = release_backups(root)
+    older = [path for path, _ in copies if path != newest]
+    excess = len(older) - (RELEASE_BACKUP_KEEP - 1)
+    if excess <= 0:
+        return
+    with log.open("a") as output:
+        for path in older[:excess]:
+            try:
+                path.unlink()
+            except OSError as error:
+                print(f"Backup retention stopped at {path.name}: {error}", file=output)
+                break
+            print(f"Removed old deployment backup: {path.name}", file=output)
+
+
 def deploy(data):
     cfg = config()
     root = pathlib.Path(cfg["root"])
@@ -262,6 +323,7 @@ def deploy(data):
                 (directory, ["npm", "run", "build"]),
             ]:
                 subprocess.run(args, cwd=cwd, check=True, timeout=1200, stdout=output, stderr=subprocess.STDOUT)
+        check_release_backup_space(root, log)
         stage("backup")
         if state["schemaChanges"]:
             services_stopped = True
@@ -270,6 +332,14 @@ def deploy(data):
         if backup.get("verified") is not True or not backup.get("backupId"):
             raise RuntimeError("A verified backup receipt is required.")
         state["backupId"] = backup["backupId"]
+        atomic(status_path, state)
+        newest_backup = release_backup_path(root, state["backupId"], version)
+        if newest_backup is not None:
+            try:
+                rotate_release_backups(root, newest_backup, log)
+            except (OSError, ValueError) as error:
+                with log.open("a") as output:
+                    print(f"Backup retention skipped: {error}", file=output)
         if state["schemaChanges"]:
             atomic(manifest_path, {**data, "schemaChanges": state["schemaChanges"],
                                    "backupMysqlServerUuid": backup.get("mysqlServerUuid")})

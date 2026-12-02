@@ -8,8 +8,11 @@ backup="$shared/backups/$backup_id.sql.gz"
 umask 077
 server_uuid=$(mysql --defaults-extra-file="$shared/mysql-backup.cnf" --batch --skip-column-names -e 'SELECT @@server_uuid')
 [[ "$server_uuid" =~ ^[0-9a-fA-F-]{36}$ ]]
-mysqldump --defaults-extra-file="$shared/mysql-backup.cnf" --all-databases --single-transaction --routines --events --triggers | gzip > "$backup"
-gzip -t "$backup"
+temporary="$(mktemp "$shared/backups/.$backup_id.XXXXXX")"
+trap 'rm -f -- "$temporary"' EXIT
+mysqldump --defaults-extra-file="$shared/mysql-backup.cnf" --all-databases --single-transaction --routines --events --triggers | gzip > "$temporary"
+gzip -t "$temporary"
+mv -T -- "$temporary" "$backup"
 python3 - "$backup" "$backup_id" "$RADIUS_RELEASE_RESULT" "$server_uuid" <<'PY'
 import hashlib,json,pathlib,sys
 path=pathlib.Path(sys.argv[1])
