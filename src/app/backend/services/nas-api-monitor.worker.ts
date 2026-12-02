@@ -1,7 +1,7 @@
 import type {PoolConnection} from 'mysql2/promise';
 import {db} from '../config/db';
 import {networkScope,withNetwork,validateLocalLicense} from './network-runtime.service';
-import {checkNetworkNasApi,readNetworkOvpn} from './network-ovpn.service';
+import {checkNetworkNasApi,readNetworkOvpn,routedOvpnApiTarget} from './network-ovpn.service';
 import {assertNasResourceScope,nasResourceTag} from './nas-resource-scope.service';
 
 const lockName='radius-lord:nas-api-monitor';
@@ -18,6 +18,29 @@ export function startNasApiMonitorWorker(){
   try{
    central=await db.pool.getConnection();
    const [locks]:any=await central.query('SELECT GET_LOCK(?,0) acquired',[lockName]);locked=Number(locks[0]?.acquired)===1;if(!locked)return;
+   const routedTarget=routedOvpnApiTarget();
+   if(routedTarget){
+    try{
+     const [rows]=await central.query<import('mysql2/promise').RowDataPacket[]>(
+      "SELECT t.slug FROM tenant_environments e JOIN tenants t ON t.id=e.tenant_id WHERE e.id=? AND e.archived_at IS NULL AND e.status='ready' AND t.archived_at IS NULL AND t.status='active'",
+      [routedTarget.environmentId],
+     );
+     if(rows[0]){
+      const scope=await networkScope(rows[0].slug);
+      if(Number(scope.environment_id)===routedTarget.environmentId){
+       await withNetwork(scope,async app=>{
+        await validateLocalLicense(app,scope);
+        await checkNetworkNasApi(central!,app,routedTarget.nasId,scope,undefined,undefined,true,false,false,true);
+       });
+      }
+     }
+    }catch(error){
+     const code=error instanceof Error?error.message:'';
+     if(!['NAS_OVPN_TUNNEL_NOT_CONNECTED','OVPN_GATEWAY_BUSY','NAS_API_BUSY'].includes(code)){
+      console.warn('[nas-ovpn-api-session]',{environmentId:routedTarget.environmentId,nasId:routedTarget.nasId,code:/^[A-Z0-9_]{1,80}$/.test(code)?code:'NAS_OVPN_API_UNAVAILABLE'});
+     }
+    }
+   }
    const [environments]:any=await central.query(`SELECT t.id tenantId,t.slug,e.id environmentId,p.setting_value schedule,r.setting_value healthRequest
     FROM tenants t JOIN tenant_environments e ON e.id=(SELECT MAX(candidate.id) FROM tenant_environments candidate WHERE candidate.tenant_id=t.id AND candidate.archived_at IS NULL)
     LEFT JOIN platform_settings p ON p.setting_group='nas_api_monitor' AND p.setting_key=CONCAT('environment_',e.id)
