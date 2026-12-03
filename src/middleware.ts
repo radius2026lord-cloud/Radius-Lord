@@ -1,8 +1,9 @@
 import { NextResponse, type NextRequest } from 'next/server';
 
-function redirectOnCurrentOrigin(path: '/login' | '/Dashboard') {
-  // Keep the public origin even when the reverse proxy supplies an internal URL.
-  return new NextResponse(null, { status: 307, headers: { Location: path } });
+function redirectOnCurrentOrigin(req: NextRequest, path: '/login' | '/Dashboard') {
+  const origin = process.env.RADIUS_PUBLIC_ORIGIN ||
+    (process.env.NODE_ENV === 'production' ? 'https://radius.lord-homs.com' : req.nextUrl.origin);
+  return NextResponse.redirect(new URL(path, origin));
 }
 
 export function middleware(req: NextRequest) {
@@ -11,15 +12,15 @@ export function middleware(req: NextRequest) {
 
   // إذا فتح المستخدم المسار الأساسي "/" نعيد توجيهه إلى "/login"
   if (pathname === '/') {
-    return redirectOnCurrentOrigin('/login');
+    return redirectOnCurrentOrigin(req, '/login');
   }
 
   if (!token && pathname !== '/login') {
-    return redirectOnCurrentOrigin('/login');
+    return redirectOnCurrentOrigin(req, '/login');
   }
 
   if (token && pathname === '/login') {
-    return redirectOnCurrentOrigin('/Dashboard');
+    return redirectOnCurrentOrigin(req, '/Dashboard');
   }
 
   return NextResponse.next();
