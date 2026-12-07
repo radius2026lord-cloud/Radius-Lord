@@ -2,19 +2,42 @@ import { Response } from 'express';
 import { db } from '../config/db';
 import { AuthenticatedRequest } from '../middleware/auth.middleware';
 import { writeAuditLog } from '../services/audit.service';
+import { collectionPage, collectionStatusCounts, readCollectionPagination } from '../services/collection-pagination';
 
 export const listCustomersController = async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const result = await db.query(
+    const { requested, page, pageSize, search, status } = readCollectionPagination(req.query);
+    const searchWhere = search
+      ? `WHERE (${['full_name', 'username', 'email', 'phone', 'country'].map((column) => `LOCATE(LOWER(?), LOWER(${column})) > 0`).join(' OR ')})`
+      : '';
+    const searchParams = search ? Array<string>(5).fill(search) : [];
+    let where = searchWhere;
+    const params: (string | number)[] = [...searchParams];
+    let pagination;
+    let counts;
+
+    if (requested) {
+      const [statusRows] = await db.query(`SELECT status, COUNT(*) AS count FROM customers ${searchWhere} GROUP BY status`, searchParams);
+      counts = collectionStatusCounts(statusRows as Array<{ status: string; count: number | string }>);
+      if (status !== 'all') {
+        where += `${where ? ' AND' : ' WHERE'} status = ?`;
+        params.push(status);
+      }
+      const total = Object.prototype.hasOwnProperty.call(counts, status) ? counts[status] : 0;
+      pagination = collectionPage(page, pageSize, total);
+      params.push(pageSize, (pagination.page - 1) * pageSize);
+    }
+
+    const [rows] = await db.query(
       `SELECT id, full_name, username, email, phone, country, status, last_login_at, created_at
-       FROM customers
-       ORDER BY id DESC`,
+       FROM customers ${where}
+       ORDER BY id DESC${pagination ? ' LIMIT ? OFFSET ?' : ''}`,
+      params,
     );
-    const rows = result[0] as any[];
 
     return res.json({
       success: true,
-      customers: rows.map((row) => ({
+      customers: (rows as any[]).map((row) => ({
         id: row.id,
         fullName: row.full_name,
         username: row.username,
@@ -25,6 +48,7 @@ export const listCustomersController = async (req: AuthenticatedRequest, res: Re
         lastLoginAt: row.last_login_at,
         createdAt: row.created_at,
       })),
+      ...(pagination && { pagination, counts }),
     });
   } catch (err) {
     console.error('List customers error:', err);

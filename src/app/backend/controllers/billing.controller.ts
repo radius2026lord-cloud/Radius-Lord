@@ -4,6 +4,7 @@ import { db } from '../config/db';
 import { writeAuditLog } from '../services/audit.service';
 import { ensureCentralSubscription, readEnvironmentSummary, EnvironmentRequestError } from '../services/subscription-environment.service';
 import { AuthenticatedRequest } from '../middleware/auth.middleware';
+import { listMasterActivity } from '../services/master-activity.service';
 
 const publicKeys=['contact_name','whatsapp_number','whatsapp_enabled','whatsapp_button_text','whatsapp_message_template','payment_instructions','support_email','support_phone_primary','support_phone_secondary'];
 function paymentCode(){return 'PAY-RL-'+new Date().getFullYear()+'-'+randomBytes(4).toString('hex').toUpperCase();}
@@ -23,13 +24,12 @@ export async function updatePaymentSettingsController(req:AuthenticatedRequest,r
 
 export async function getMasterActivityController(req:AuthenticatedRequest,res:Response){
  try{
-  const [customers]=await db.query("SELECT id,full_name,username,created_at FROM customers ORDER BY created_at DESC LIMIT 20");
-  const [orders]=await db.query("SELECT o.id,o.customer_id,o.payment_code,o.plan_name_snapshot,o.deployment_name_snapshot,o.total_amount,o.currency_code,o.status,o.created_at,c.full_name,c.username FROM payment_orders o JOIN customers c ON c.id=o.customer_id WHERE o.status<>'manual_authorized' ORDER BY o.created_at DESC LIMIT 30");
-  const [events]=await db.query("SELECT e.id,e.payment_order_id,e.event_type,e.to_status,e.created_at,o.payment_code,o.customer_id,o.plan_name_snapshot,c.full_name,c.username FROM payment_order_events e JOIN payment_orders o ON o.id=e.payment_order_id JOIN customers c ON c.id=o.customer_id WHERE e.event_type<>'created' ORDER BY e.created_at DESC LIMIT 30");
-  const activity=[...(customers as any[]).map(r=>({id:'customer-'+r.id,type:'account_created',customerId:r.id,customerName:r.full_name,username:r.username,title:'إنشاء حساب جديد',description:'أنشأ حسابًا جديدًا في Radius Lord',createdAt:r.created_at})),...(orders as any[]).map(r=>({id:'order-'+r.id,type:'payment_order_created',customerId:r.customer_id,customerName:r.full_name,username:r.username,title:'اختيار خطة وتوليد كود دفع',description:`اختار خطة ${r.plan_name_snapshot}${r.deployment_name_snapshot?` — ${r.deployment_name_snapshot}`:''}`,paymentCode:r.payment_code,totalAmount:Number(r.total_amount),currency:r.currency_code,status:r.status,createdAt:r.created_at})),...(events as any[]).map(r=>({id:'event-'+r.id,type:r.event_type,customerId:r.customer_id,customerName:r.full_name,username:r.username,title:r.event_type==='sent_to_whatsapp'?'انتقل العميل إلى WhatsApp':r.event_type==='confirmed_paid'?'تم تأكيد الدفع':'تحديث طلب الدفع',description:`طلب الدفع ${r.payment_code}`,paymentCode:r.payment_code,status:r.to_status,createdAt:r.created_at}))].sort((a:any,b:any)=>new Date(b.createdAt).getTime()-new Date(a.createdAt).getTime()).slice(0,40);
-  const [summaryRows]=await db.query(`SELECT (SELECT COUNT(*) FROM customers WHERE created_at>=CURRENT_DATE AND created_at<CURRENT_DATE+INTERVAL 1 DAY) new_accounts_today,(SELECT COUNT(*) FROM payment_orders WHERE status<>'manual_authorized' AND created_at>=CURRENT_DATE AND created_at<CURRENT_DATE+INTERVAL 1 DAY) payment_orders_today,(SELECT COUNT(*) FROM payment_orders WHERE status='awaiting_confirmation') awaiting_confirmation,(SELECT COUNT(*) FROM payment_orders WHERE paid_at>=CURRENT_DATE AND paid_at<CURRENT_DATE+INTERVAL 1 DAY AND status IN ('paid','completed')) paid_today`);
+  const [activity, [summaryRows]] = await Promise.all([
+    listMasterActivity(req.query),
+    db.query(`SELECT (SELECT COUNT(*) FROM customers WHERE created_at>=CURRENT_DATE AND created_at<CURRENT_DATE+INTERVAL 1 DAY) new_accounts_today,(SELECT COUNT(*) FROM payment_orders WHERE status<>'manual_authorized' AND created_at>=CURRENT_DATE AND created_at<CURRENT_DATE+INTERVAL 1 DAY) payment_orders_today,(SELECT COUNT(*) FROM payment_orders WHERE status='awaiting_confirmation') awaiting_confirmation,(SELECT COUNT(*) FROM payment_orders WHERE paid_at>=CURRENT_DATE AND paid_at<CURRENT_DATE+INTERVAL 1 DAY AND status IN ('paid','completed')) paid_today`),
+  ]);
   const summary=(summaryRows as any[])[0];
-  return res.json({success:true,summary:{newAccountsToday:Number(summary.new_accounts_today),paymentOrdersToday:Number(summary.payment_orders_today),awaitingConfirmation:Number(summary.awaiting_confirmation),paidToday:Number(summary.paid_today)},activity});
+  return res.json({success:true,summary:{newAccountsToday:Number(summary.new_accounts_today),paymentOrdersToday:Number(summary.payment_orders_today),awaitingConfirmation:Number(summary.awaiting_confirmation),paidToday:Number(summary.paid_today)},...activity});
  }catch(e){console.error('Master activity error:',e);return res.status(500).json({success:false,message:'تعذر تحميل النشاط المباشر حاليًا.'});}
 }
 
