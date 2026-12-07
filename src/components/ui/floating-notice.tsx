@@ -27,7 +27,7 @@ export default function FloatingNotice({error,warning:warningMessage,message,onD
  if(!mounted||!visible)return null;
  const warning=visible.warning;
  const caution=visible.caution;
- return createPortal(<div dir="rtl" className="pointer-events-none fixed inset-x-0 bottom-6 z-[11000] flex justify-center px-3 sm:bottom-7">
+ return createPortal(<div dir="rtl" className="pointer-events-none fixed inset-x-0 bottom-[max(1.5rem,var(--rl-footer-notice-offset,0px))] z-[11000] flex justify-center px-3 sm:bottom-[max(1.75rem,var(--rl-footer-notice-offset,0px))]">
   <div key={`${warning}:${caution}:${visible.text}`} data-state={closing?"closed":"open"} role={warning?"alert":"status"} aria-live={warning?"assertive":"polite"} aria-atomic="true" onMouseEnter={()=>setPaused(true)} onMouseLeave={()=>setPaused(false)} onFocusCapture={()=>setPaused(true)} onBlurCapture={event=>{if(!event.currentTarget.contains(event.relatedTarget))setPaused(false);}} className={`rl-floating-notice pointer-events-auto flex w-fit max-w-full items-center gap-3 rounded-[18px] border border-white/[.08] bg-[#171717] px-4 py-3 text-white shadow-[0_12px_36px_rgba(0,0,0,.32)] sm:min-h-[64px] sm:px-5`}>
    <span className="grid h-6 w-6 shrink-0 place-items-center">
     {warning||caution?<TriangleAlert className={`h-5 w-5 ${warning?"text-rose-400":"text-amber-400"}`}/>:<CircleCheck className="h-5 w-5 text-emerald-500"/>}

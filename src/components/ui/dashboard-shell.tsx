@@ -4,8 +4,10 @@ import Link from "next/link";
 import Image from "next/image";
 import { usePathname } from "next/navigation";
 import { useTheme } from "next-themes";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import * as Dialog from "@radix-ui/react-dialog";
 import FloatingNotice from "./floating-notice";
+import ProjectButton from "./project-button";
 import ServerStatusFooter from "./server-status-footer";
 import TransitionOverlay from "@/components/ui/transition-overlay";
 import { useOptionalAuth } from "@/components/auth/auth-provider";
@@ -185,6 +187,7 @@ export default function DashboardShell({ children,network }: { children: React.R
   const [mounted, setMounted] = useState(false);
   const [collapsed, setCollapsed] = useState(true);
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [mobileFooterOpen, setMobileFooterOpen] = useState(false);
   const [accountOpen, setAccountOpen] = useState(false);
   const [notificationsOpen,setNotificationsOpen]=useState(false);
   const notificationRef=useRef<HTMLDivElement>(null);
@@ -206,7 +209,16 @@ export default function DashboardShell({ children,network }: { children: React.R
   useEffect(()=>{if(collapsed&&navRevealTimer.current){clearTimeout(navRevealTimer.current);navRevealTimer.current=null;}},[collapsed]);
   useEffect(() => setMounted(true), []);
   useEffect(()=>{if(!sectionMenuOpen)return;const close=(event:MouseEvent)=>{if(sectionMenuRef.current&&!sectionMenuRef.current.contains(event.target as Node))setSectionMenuOpen(false)};const onKeyDown=(event:KeyboardEvent)=>{if(event.key==="Escape")setSectionMenuOpen(false)};document.addEventListener("mousedown",close);document.addEventListener("keydown",onKeyDown);return()=>{document.removeEventListener("mousedown",close);document.removeEventListener("keydown",onKeyDown)}},[sectionMenuOpen]);
-  useEffect(()=>{setSectionMenuOpen(false)},[pathname]);
+  useEffect(() => {
+    setSectionMenuOpen(false);
+    setMobileOpen(false);
+  }, [pathname]);
+  useEffect(() => {
+    const desktop = window.matchMedia("(min-width: 1024px)");
+    const closeMobileNav = () => { if (desktop.matches) setMobileOpen(false); };
+    desktop.addEventListener("change", closeMobileNav);
+    return () => desktop.removeEventListener("change", closeMobileNav);
+  }, []);
 
   const logout = async () => {
     if (loggingOut) return;
@@ -228,24 +240,47 @@ export default function DashboardShell({ children,network }: { children: React.R
   const shellMotion = "rl-sidebar-motion";
   const customerOnboarding = accountType === "customer" && (pathname === "/Dashboard" || pathname.indexOf("/Dashboard/customer-plans") === 0 || pathname.indexOf("/Dashboard/customer-payment") === 0);
   useEffect(() => {
-    if ((!network&&accountType !== "master_admin") || customerOnboarding) return;
+    if (customerOnboarding) return;
     const root = shellRootRef.current, footer = footerRef.current;
     if (!root || !footer) return;
-    const measure = () => root.style.setProperty("--rl-footer-space", `${Math.max(0,Math.ceil(root.getBoundingClientRect().bottom-footer.getBoundingClientRect().top))+12}px`);
-    measure();const observer = new ResizeObserver(measure);observer.observe(footer);window.addEventListener("resize",measure);
-    return () => { observer.disconnect();window.removeEventListener("resize",measure);root.style.removeProperty("--rl-footer-space"); };
-  }, [accountType, customerOnboarding,Boolean(network)]);
+    const measure = () => {
+      const top = footer.getBoundingClientRect().top;
+      root.style.setProperty("--rl-footer-space", `${Math.max(0, Math.ceil(root.getBoundingClientRect().bottom - top)) + 12}px`);
+      document.documentElement.style.setProperty("--rl-footer-notice-offset", `${Math.max(0, Math.ceil(window.innerHeight - top)) + 12}px`);
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(footer);
+    observer.observe(root);
+    window.addEventListener("resize", measure);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", measure);
+      root.style.removeProperty("--rl-footer-space");
+      document.documentElement.style.removeProperty("--rl-footer-notice-offset");
+    };
+  }, [customerOnboarding]);
 
-  const currentTitle = useMemo(() => {
-    if (accountType === "master_admin" && new RegExp("^/Dashboard/connection-servers/[^/]+$").test(pathname) && !pathname.endsWith("/add")) return "تفاصيل وإعداد خادم الاتصال";
-    if (pathname === home.href) return home.label;
-    return findNavMatch(navGroups,pathname)?.item.label ?? "الصفحة الرئيسية";
-  }, [pathname,accountType,network?.basePath,navGroups,home.href]);
+  const activeNav = findNavMatch(navGroups, pathname);
+  const activeGroup = activeNav?.group;
+  const activeGroupLabel = activeGroup?.label;
+  const activeHref = activeNav?.item.href;
+  const currentTitle = accountType === "master_admin" && /^\/Dashboard\/connection-servers\/[^/]+$/.test(pathname) && !pathname.endsWith("/add")
+    ? "تفاصيل وإعداد خادم الاتصال"
+    : activeNav?.item.label ?? home.label;
 
   useEffect(() => {
-    const match=findNavMatch(navGroups,pathname);
-    if(match)setOpenNavGroups(current=>current[match.group.label]?current:{...current,[match.group.label]:true});
-  }, [pathname,accountType,network?.basePath]);
+    if (activeGroupLabel) setOpenNavGroups((current) => current[activeGroupLabel] ? current : { ...current, [activeGroupLabel]: true });
+  }, [pathname, activeGroupLabel]);
+
+  function changeMobileNav(open: boolean) {
+    setMobileOpen(open);
+    if (open) {
+      setAccountOpen(false);
+      setNotificationsOpen(false);
+      setSectionMenuOpen(false);
+    }
+  }
 
   const revealNavGroup = (label: string) => {
     if(navRevealTimer.current)clearTimeout(navRevealTimer.current);
@@ -274,12 +309,12 @@ export default function DashboardShell({ children,network }: { children: React.R
       <div className="flex h-full flex-col">
         <div className={`flex items-center pb-4 pt-3 ${shellMotion} ${compact ? "justify-center px-0" : "justify-between px-3"}`}>
           <Brand compact={compact} />
-          {mobile && <button onClick={() => setMobileOpen(false)} className="grid h-10 w-10 place-items-center rounded-xl border border-slate-200/80 dark:border-white/10" aria-label="إغلاق القائمة"><X className="h-5 w-5" /></button>}
+          {mobile && <Dialog.Close asChild><ProjectButton variant="secondary" size="icon" className="h-11 w-11" aria-label="إغلاق القائمة"><X aria-hidden="true" /></ProjectButton></Dialog.Close>}
         </div>
-        <nav ref={mobile ? undefined : desktopNavRef} style={{overflowAnchor:"none"}} className={`sidebar min-h-0 flex-1 overflow-y-auto pb-3 scroll-smooth ${shellMotion} ${compact ? "px-3" : "px-2"}`}>
+        <nav ref={mobile ? undefined : desktopNavRef} aria-label="التنقّل الرئيسي" style={{overflowAnchor:"none"}} className={`sidebar min-h-0 flex-1 overflow-y-auto pb-3 scroll-smooth ${shellMotion} ${compact ? "px-3" : "px-2"}`}>
           {(accountType === "master_admin" || network) && (
             <div className="mb-3">
-              <Link href={home.href} onClick={() => mobile && setMobileOpen(false)} title={compact ? home.label : undefined} className={`group flex min-h-12 items-center rounded-[18px] rl-nav-main text-[15px] font-medium ${shellMotion} ${pathname === home.href ? "bg-[#e9f2ff] text-[#0758e9] dark:bg-white/[.055] dark:text-white" : "text-slate-600 hover:bg-[#edf4fb] hover:text-[#0758e9] dark:text-white dark:hover:bg-white/[.045] dark:hover:text-white"} ${compact ? "justify-center px-0" : "gap-3 px-2"}`}>
+              <Link href={home.href} aria-current={pathname === home.href ? "page" : undefined} onClick={() => mobile && setMobileOpen(false)} title={compact ? home.label : undefined} className={`group flex min-h-12 items-center rounded-[18px] rl-nav-main text-[15px] font-medium ${shellMotion} ${pathname === home.href ? "bg-[#e9f2ff] text-[#0758e9] dark:bg-white/[.055] dark:text-white" : "text-slate-600 hover:bg-[#edf4fb] hover:text-[#0758e9] dark:text-white dark:hover:bg-white/[.045] dark:hover:text-white"} ${compact ? "justify-center px-0" : "gap-3 px-2"}`}>
                 <span className={`grid h-10 w-10 shrink-0 place-items-center rounded-full transition-all duration-500 ${pathname === home.href ? "sidebar-active-icon bg-gradient-to-br from-[#1479ff] to-[#0758e9] text-white shadow-[0_8px_20px_rgba(20,121,255,.28)]" : "bg-[#e2e9f1] text-[#315985] dark:bg-[var(--oneui-surface-3)] dark:text-[var(--oneui-muted)]"}`}><Home className="h-5 w-5" /></span>
                 <span className={`overflow-hidden whitespace-nowrap font-[600] ${shellMotion} ${compact ? "max-w-0 -translate-x-2 opacity-0" : "max-w-[180px] opacity-100"}`}>الصفحة الرئيسية</span>
               </Link>
@@ -287,18 +322,18 @@ export default function DashboardShell({ children,network }: { children: React.R
           )}
           {(navGroups).map((group) => {
             const GroupIcon = group.icon;
-            const groupActive = findNavMatch(navGroups,pathname)?.group.label===group.label;
+            const groupActive = activeGroupLabel === group.label;
             const open = Boolean(openNavGroups[group.label]);
             return <div key={group.label} ref={mobile ? undefined : (el) => { navGroupRefs.current[group.label] = el; }} className="mb-2">
-              <button type="button" onClick={() => compact && !mobile ? setCollapsed(false) : toggleNavGroup(group.label, !open, mobile)} title={compact ? group.label : undefined} className={`group flex min-h-12 w-full items-center rounded-[18px] rl-nav-main text-[15px] font-medium ${shellMotion} ${groupActive ? "text-[#0758e9] dark:text-white" : "text-slate-600 hover:bg-[#edf4fb] hover:text-[#0758e9] dark:text-white dark:hover:bg-white/[.045] dark:hover:text-white"} ${compact ? "justify-center px-0" : "gap-3 px-2"}`}>
+              <button type="button" aria-expanded={!compact && open} onClick={() => compact && !mobile ? setCollapsed(false) : toggleNavGroup(group.label, !open, mobile)} title={compact ? group.label : undefined} className={`group flex min-h-12 w-full items-center rounded-[18px] rl-nav-main text-[15px] font-medium ${shellMotion} ${groupActive ? "text-[#0758e9] dark:text-white" : "text-slate-600 hover:bg-[#edf4fb] hover:text-[#0758e9] dark:text-white dark:hover:bg-white/[.045] dark:hover:text-white"} ${compact ? "justify-center px-0" : "gap-3 px-2"}`}>
                 <span className={`grid h-10 w-10 shrink-0 place-items-center rounded-full transition-all duration-500 ${groupActive ? "sidebar-active-icon bg-gradient-to-br from-[#1479ff] to-[#0758e9] text-white shadow-[0_8px_20px_rgba(20,121,255,.20)]" : "bg-[#e2e9f1] text-[#315985] group-hover:bg-[#d7e7f8] dark:bg-[var(--oneui-surface-3)] dark:text-[var(--oneui-muted)] dark:group-hover:bg-[#454149] dark:group-hover:text-[#f1eef4]"}`}><GroupIcon className="h-5 w-5" /></span>
                 <span className={`min-w-0 flex-1 overflow-hidden ${group.label === "الخوادم والبنية التحتية" ? "whitespace-normal leading-5" : "whitespace-nowrap"} text-right font-[600] ${shellMotion} ${compact ? "max-w-0 opacity-0" : "max-w-[160px] opacity-100"}`}>{group.label}</span>
                 {!compact && <ChevronDown className={`h-4 w-4 shrink-0 transition-transform duration-500 ${open ? "rotate-180" : ""}`} />}
               </button>
-              <div className={`grid transition-[grid-template-rows,opacity] duration-[450ms] ease-[cubic-bezier(.45,0,.25,1)] motion-reduce:transition-none ${!compact && open ? "grid-rows-[1fr] opacity-100" : "grid-rows-[0fr] opacity-0"}`}>
+              <div ref={element => { if (element) element.inert = compact || !open; }} className={`grid transition-[grid-template-rows,opacity] duration-[450ms] ease-[cubic-bezier(.45,0,.25,1)] motion-reduce:transition-none ${!compact && open ? "grid-rows-[1fr] opacity-100" : "grid-rows-[0fr] opacity-0"}`}>
                 <div className="min-h-0 overflow-hidden"><div className="space-y-1 py-1 pr-5">
                   {group.items.map((item) => {
-                    const Icon = item.icon; const active = findNavMatch(navGroups,pathname)?.item.href===item.href;
+                    const Icon = item.icon; const active = activeHref === item.href;
                     return <Link key={item.href} href={item.href} aria-current={active ? "page" : undefined} onClick={() => mobile && setMobileOpen(false)} className={`flex min-h-10 items-center gap-2 rounded-[14px] px-2 rl-nav-sub text-[13px] font-medium transition ${active ? "bg-[#e9f2ff] text-[#0758e9] dark:bg-white/[.055] dark:text-white" : "text-slate-500 hover:bg-[#edf4fb] hover:text-[#0758e9] dark:text-white dark:hover:bg-white/[.045] dark:hover:text-white"}`}><Icon className="h-4 w-4 shrink-0" /><span>{item.label}</span></Link>;
                   })}
                 </div></div>
@@ -321,21 +356,34 @@ export default function DashboardShell({ children,network }: { children: React.R
   return (
     <>
     
-    <div ref={shellRootRef} dir="rtl" className={`dashboard-shell-root ${subscribersWorkspace?"rl-hostinger-subscribers":""} ${homeWorkspace?"rl-home-workspace":""} relative h-screen overflow-hidden ${continuousWorkspace ? "bg-[#f1f3f5] dark:bg-[var(--oneui-bg)]" : "bg-[#dce5ef] dark:bg-[var(--oneui-bg)]"} text-[#102a63] transition-colors dark:text-[var(--oneui-text)] ${loggingOut ? "dashboard-logout-active" : ""}`}>
+    <div ref={shellRootRef} dir="rtl" className={`dashboard-shell-root ${subscribersWorkspace?"rl-hostinger-subscribers":""} ${homeWorkspace?"rl-home-workspace":""} relative h-dvh overflow-hidden ${continuousWorkspace ? "bg-[#f1f3f5] dark:bg-[var(--oneui-bg)]" : "bg-[#dce5ef] dark:bg-[var(--oneui-bg)]"} text-[#102a63] transition-colors dark:text-[var(--oneui-text)] ${loggingOut ? "dashboard-logout-active" : ""}`}>
       <aside onPointerEnter={event => { if (event.pointerType !== "touch") scheduleSidebar(false); }} onPointerLeave={event => { if (event.pointerType !== "touch") scheduleSidebar(true); }} className={`dashboard-logout-surface fixed bottom-3 right-3 top-3 z-40 hidden ${sidebarWidth} overflow-hidden rounded-[22px] border border-white/70 bg-[#f9fbfe]/95 shadow-[0_16px_44px_rgba(46,75,107,.12)] backdrop-blur-xl ${shellMotion} dark:border-white/[.10] dark:bg-[var(--oneui-surface)]/95 dark:shadow-[0_18px_50px_rgba(0,0,0,.22)] lg:block`}>
         {renderSidebarContent()}
       </aside>
-      <div ref={element => { if (element) element.inert = !mobileOpen; }} aria-hidden={!mobileOpen} data-open={mobileOpen} className="rl-mobile-sidebar dashboard-logout-surface fixed inset-0 z-[80] lg:hidden"><button className="rl-mobile-sidebar-backdrop absolute inset-0 bg-slate-950/45 backdrop-blur-sm" onClick={() => setMobileOpen(false)} aria-label="إغلاق القائمة" /><aside className="rl-mobile-sidebar-panel absolute bottom-3 right-3 top-3 w-[min(86vw,330px)] overflow-hidden rounded-[22px] border border-white/70 bg-[#f9fbfe] shadow-2xl dark:border-white/10 dark:bg-[var(--oneui-surface)]">{renderSidebarContent(true)}</aside></div>
-
+      <Dialog.Root open={mobileOpen} onOpenChange={changeMobileNav}>
+        <Dialog.Portal container={shellRootRef.current}>
+          <Dialog.Overlay className="rl-mobile-sidebar-backdrop fixed inset-0 z-[80] bg-slate-950/45 backdrop-blur-sm lg:hidden" />
+          <Dialog.Content dir="rtl" aria-describedby={undefined} className="rl-mobile-sidebar-panel fixed bottom-3 right-3 top-3 z-[81] w-[min(86vw,330px)] overflow-hidden rounded-[22px] border border-white/70 bg-[#f9fbfe] text-[#102a63] shadow-2xl outline-none dark:border-white/10 dark:bg-[var(--oneui-surface)] dark:text-[var(--oneui-text)] lg:hidden">
+            <Dialog.Title className="sr-only">التنقّل الرئيسي</Dialog.Title>
+            {renderSidebarContent(true)}
+          </Dialog.Content>
+        </Dialog.Portal>
       <div className={`dashboard-main-shell dashboard-logout-surface ${mainGap} flex h-dvh min-h-0 min-w-0 flex-col overflow-hidden ${shellMotion}`}>
-        <header className="relative z-30 shrink-0 px-3 pt-3 md:px-4 lg:px-5"><div className="flex min-h-[62px] items-center gap-3 rounded-[16px] border border-white/80 bg-[#f9fbfe]/95 px-3.5 shadow-[0_12px_34px_rgba(60,88,116,.10)] backdrop-blur-xl dark:border-white/[.10] dark:bg-[var(--oneui-surface)]/95 dark:shadow-[0_12px_34px_rgba(0,0,0,.18)] sm:px-5">
-          <button onClick={() => setMobileOpen(true)} className="grid h-10 w-10 shrink-0 place-items-center rounded-2xl border border-[#d5e2ef] bg-white text-[#0758e9] dark:border-white/10 dark:bg-[var(--oneui-surface-2)] dark:text-white lg:hidden" aria-label="فتح القائمة"><Menu className="h-5 w-5" /></button>
-          <div className="min-w-0 flex-1 px-1">
+        <header className="relative z-30 shrink-0 px-3 pt-3 md:px-4 lg:px-5"><div className="flex min-h-14 items-center gap-2 rounded-[16px] border border-white/80 bg-[#f9fbfe]/95 px-2 py-1.5 shadow-[0_12px_34px_rgba(60,88,116,.10)] backdrop-blur-xl dark:border-white/[.10] dark:bg-[var(--oneui-surface)]/95 dark:shadow-[0_12px_34px_rgba(0,0,0,.18)] lg:min-h-[62px] lg:gap-3 lg:px-5">
+          <Dialog.Trigger asChild>
+            <ProjectButton variant="secondary" size="icon" className="h-11 w-11 rounded-xl bg-white text-[#0758e9] dark:bg-[var(--oneui-surface-2)] dark:text-white lg:hidden" aria-label="فتح قائمة التنقّل">
+              <Menu aria-hidden="true" className="!h-5 !w-5" />
+            </ProjectButton>
+          </Dialog.Trigger>
+          <div className="min-w-0 flex-1 lg:hidden">
+            {activeGroup && <div className="truncate text-[11px] leading-4 text-slate-600 dark:text-slate-400">{activeGroup.label}</div>}
+            <div aria-current="page" title={currentTitle} className="line-clamp-2 break-words text-sm font-semibold leading-5 text-slate-900 dark:text-slate-100">{currentTitle}</div>
+          </div>
+          <div className="hidden min-w-0 flex-1 px-1 lg:block">
             {(() => {
-              const match=findNavMatch(navGroups,pathname);
-              const group=match?.group;
-              const current=match?.item;
-              const currentLabel=accountType==="master_admin"&&new RegExp("^/Dashboard/connection-servers/[^/]+$").test(pathname)&&!pathname.endsWith("/add")?"تفاصيل وإعداد خادم الاتصال":current?.label??currentTitle;
+              const group=activeGroup;
+              const current=activeNav?.item;
+              const currentLabel=currentTitle;
               return <nav aria-label="دليل التنقل" dir="rtl" className="rl-breadcrumb flex min-w-0 items-center gap-2 overflow-visible text-[13px] font-medium sm:gap-2.5 sm:text-sm">
                 <Link href={home.href} aria-label={home.label} title={home.label} className="grid h-8 w-8 shrink-0 place-items-center rounded-lg text-[#5f6368] transition hover:bg-black/[.04] hover:text-[#202124] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#8eabc8] dark:text-slate-400 dark:hover:bg-white/[.06] dark:hover:text-white"><Home className="h-[18px] w-[18px]"/></Link>
                 <ChevronLeft aria-hidden="true" className="h-4 w-4 shrink-0 text-[#9aa0a6] dark:text-slate-500"/>
@@ -344,9 +392,9 @@ export default function DashboardShell({ children,network }: { children: React.R
               </nav>;
             })()}
           </div>
-          <div className="mr-auto flex items-center gap-2 sm:gap-3">
-            {!network&&<div className="hidden min-h-10 items-center gap-3 rounded-[22px] border border-[#d7e3ef] bg-white px-4 dark:border-white/[.10] dark:bg-[var(--oneui-surface-2)] md:flex"><Radio className="h-5 w-5 text-[#0758e9]" /><div className="leading-tight"><div className="text-xs font-bold">RADIUS</div><div className="mt-0.5 flex items-center gap-1.5 text-[10px] text-slate-500 dark:text-[var(--oneui-muted)]"><span className="h-2 w-2 rounded-full bg-emerald-500" />Online</div></div></div>}
-{network?<div ref={notificationRef} className="relative">            <button type="button" onClick={()=>setNotificationsOpen(v=>!v)} aria-expanded={notificationsOpen} className="group relative grid h-10 w-10 place-items-center rounded-full border border-[#e5e5e8] bg-[#f4f4f5] text-[#5f6268] transition-all duration-200 hover:bg-white hover:text-[#202124] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#8eabc8] dark:border-white/[.10] dark:bg-[var(--oneui-surface)] dark:text-slate-300 dark:hover:bg-[var(--oneui-surface-2)] dark:hover:text-white" aria-label={network?(network.subscriptionAlert?"الإشعارات، تنبيه تجديد الاشتراك":"الإشعارات، لا توجد تنبيهات اشتراك"):"الإشعارات، 3 غير مقروءة"} title="الإشعارات"><Bell className="h-[18px] w-[18px] transition-transform duration-200 group-hover:-rotate-6" />{(!network||network.subscriptionAlert)&&<span className="absolute -left-1 -top-1 grid h-[17px] min-w-[17px] place-items-center rounded-full border-2 border-white bg-[#ffad16] px-1 text-[9px] font-bold leading-none text-[#17386d] dark:border-[#302e33]">{network?1:3}</span>}</button>{notificationsOpen&&<div className="absolute start-0 top-full z-50 mt-3 w-[min(310px,80vw)] rounded-2xl border border-slate-200 bg-white p-4 text-right shadow-lg dark:border-white/10 dark:bg-[var(--oneui-surface)]"><p className="mb-3 text-sm font-semibold">الإشعارات</p>{network.subscriptionAlert?<Link href={network.subscriptionAlert.href} onClick={()=>setNotificationsOpen(false)} className="block rounded-xl border border-amber-300/50 bg-amber-50 p-3 dark:bg-amber-500/10"><p className="text-sm font-semibold text-amber-800 dark:text-amber-200">{network.subscriptionAlert.title}</p><p className="mt-2 text-xs leading-6 text-slate-600 dark:text-slate-300">{network.subscriptionAlert.body}</p></Link>:<p className="text-xs text-slate-500 dark:text-slate-400">لا توجد تنبيهات اشتراك حاليًا.</p>}</div>}</div>:(<button type="button" className="group relative grid h-10 w-10 place-items-center rounded-full border border-[#e5e5e8] bg-[#f4f4f5] text-[#5f6268] transition-all duration-200 hover:bg-white hover:text-[#202124] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#8eabc8] dark:border-white/[.10] dark:bg-[var(--oneui-surface)] dark:text-slate-300 dark:hover:bg-[var(--oneui-surface-2)] dark:hover:text-white" aria-label="الإشعارات، 3 غير مقروءة" title="الإشعارات"><Bell className="h-[18px] w-[18px] transition-transform duration-200 group-hover:-rotate-6" /><span className="absolute -left-1 -top-1 grid h-[17px] min-w-[17px] place-items-center rounded-full border-2 border-white bg-[#ffad16] px-1 text-[9px] font-bold leading-none text-[#17386d] dark:border-[#302e33]">3</span></button>)}
+          <div className="mr-auto flex shrink-0 items-center gap-1.5 sm:gap-3">
+            {!network&&<div className="hidden min-h-10 items-center gap-3 rounded-[22px] border border-[#d7e3ef] bg-white px-4 dark:border-white/[.10] dark:bg-[var(--oneui-surface-2)] lg:flex"><Radio className="h-5 w-5 text-[#0758e9]" /><div className="leading-tight"><div className="text-xs font-bold">RADIUS</div><div className="mt-0.5 flex items-center gap-1.5 text-[10px] text-slate-500 dark:text-[var(--oneui-muted)]"><span className="h-2 w-2 rounded-full bg-emerald-500" />Online</div></div></div>}
+{network?<div ref={notificationRef} className="relative">            <button type="button" onClick={()=>setNotificationsOpen(v=>!v)} aria-expanded={notificationsOpen} className="group relative grid h-10 w-10 place-items-center rounded-full border border-[#e5e5e8] bg-[#f4f4f5] text-[#5f6268] transition-all duration-200 hover:bg-white hover:text-[#202124] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#8eabc8] dark:border-white/[.10] dark:bg-[var(--oneui-surface)] dark:text-slate-300 dark:hover:bg-[var(--oneui-surface-2)] dark:hover:text-white" aria-label={network?(network.subscriptionAlert?"الإشعارات، تنبيه تجديد الاشتراك":"الإشعارات، لا توجد تنبيهات اشتراك"):"الإشعارات، 3 غير مقروءة"} title="الإشعارات"><Bell className="h-[18px] w-[18px] transition-transform duration-200 group-hover:-rotate-6" />{(!network||network.subscriptionAlert)&&<span className="absolute -left-1 -top-1 grid h-[17px] min-w-[17px] place-items-center rounded-full border-2 border-white bg-[#ffad16] px-1 text-[9px] font-bold leading-none text-[#17386d] dark:border-[#302e33]">{network?1:3}</span>}</button>{notificationsOpen&&<div className="absolute end-0 top-full z-50 mt-3 w-[min(310px,80vw)] rounded-2xl border border-slate-200 bg-white p-4 text-right shadow-lg dark:border-white/10 dark:bg-[var(--oneui-surface)]"><p className="mb-3 text-sm font-semibold">الإشعارات</p>{network.subscriptionAlert?<Link href={network.subscriptionAlert.href} onClick={()=>setNotificationsOpen(false)} className="block rounded-xl border border-amber-300/50 bg-amber-50 p-3 dark:bg-amber-500/10"><p className="text-sm font-semibold text-amber-800 dark:text-amber-200">{network.subscriptionAlert.title}</p><p className="mt-2 text-xs leading-6 text-slate-600 dark:text-slate-300">{network.subscriptionAlert.body}</p></Link>:<p className="text-xs text-slate-500 dark:text-slate-400">لا توجد تنبيهات اشتراك حاليًا.</p>}</div>}</div>:(<button type="button" className="group relative grid h-10 w-10 place-items-center rounded-full border border-[#e5e5e8] bg-[#f4f4f5] text-[#5f6268] transition-all duration-200 hover:bg-white hover:text-[#202124] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#8eabc8] dark:border-white/[.10] dark:bg-[var(--oneui-surface)] dark:text-slate-300 dark:hover:bg-[var(--oneui-surface-2)] dark:hover:text-white" aria-label="الإشعارات، 3 غير مقروءة" title="الإشعارات"><Bell className="h-[18px] w-[18px] transition-transform duration-200 group-hover:-rotate-6" /><span className="absolute -left-1 -top-1 grid h-[17px] min-w-[17px] place-items-center rounded-full border-2 border-white bg-[#ffad16] px-1 text-[9px] font-bold leading-none text-[#17386d] dark:border-[#302e33]">3</span></button>)}
             <button type="button" onClick={() => setTheme(isDark ? "light" : "dark")} className="grid h-10 w-10 place-items-center rounded-full border border-[#e5e5e8] bg-[#f4f4f5] text-[#5f6268] transition-all duration-200 hover:bg-white hover:text-[#202124] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#8eabc8] dark:border-white/[.10] dark:bg-[var(--oneui-surface)] dark:text-slate-300 dark:hover:bg-[var(--oneui-surface-2)] dark:hover:text-white" aria-label="تبديل الوضع">{mounted && isDark ? <Sun className="h-5 w-5" /> : <Moon className="h-5 w-5" />}</button>
             <div className="relative hidden sm:block">
               <button type="button" onClick={() => setAccountOpen((open) => !open)} aria-haspopup="menu" aria-expanded={accountOpen} className={`flex items-center gap-2 rounded-full border py-1 pr-2 pl-3 transition-all duration-200 ease-[cubic-bezier(.22,.8,.25,1)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#8eabc8] ${accountOpen ? "border-[#e5e5e8] bg-white shadow-[0_1px_4px_rgba(0,0,0,.14)] dark:border-white/[.10] dark:bg-[var(--oneui-surface-2)] dark:shadow-[0_1px_4px_rgba(0,0,0,.32)]" : "border-[#e5e5e8] bg-[#f4f4f5] hover:bg-white dark:border-white/[.10] dark:bg-[var(--oneui-surface)] dark:hover:bg-[var(--oneui-surface-2)]"}`}><div className="grid h-8 w-8 place-items-center rounded-full bg-gradient-to-br from-[#0e74ff] to-[#073dbd] text-white"><Crown className="h-4 w-4 text-[#ffad16]" /></div><div className="leading-tight text-right"><div className="max-w-[120px] truncate text-xs font-bold">{account?.fullName || "..."}</div><div className="mt-0.5 text-[10px] text-slate-500 dark:text-[var(--oneui-muted)]">{accountType === "master_admin" ? "Master Admin" : "Customer"}</div></div></button>
@@ -360,14 +408,27 @@ export default function DashboardShell({ children,network }: { children: React.R
             </div>
           </div>
         </div></header>
-        <main style={accountType === "master_admin" || network ? {paddingBottom:"var(--rl-footer-space,84px)"} : undefined} className={`box-border min-h-0 flex-1 overflow-hidden px-3 pt-3 md:px-4 lg:px-5 ${customerOnboarding ? "pb-3" : accountType === "master_admin" ? "pb-[210px] sm:pb-[132px] xl:pb-[84px]" : "pb-[66px]"}`}><div className={`workspace-frame ${(accountType === "master_admin" || network) && !continuousWorkspace ? "rl-workspace-separated" : ""} h-full ${continuousWorkspace?"rounded-[22px] border border-[#b7c0ca] bg-transparent shadow-none dark:border-[#40556a] dark:bg-transparent":"rounded-[22px] border border-[#a9c8e8] bg-[#edf3f8]/80 shadow-[inset_0_1px_0_rgba(255,255,255,.9)] dark:border-white/[.08] dark:bg-[var(--oneui-workspace)] dark:shadow-none"} ${customerOnboarding ? "flex min-h-0 flex-col overflow-hidden p-0" : "overflow-hidden pb-[18px]"}`}>
+        <main className="box-border min-h-0 flex-1 overflow-hidden px-3 pb-[var(--rl-footer-space,64px)] pt-3 md:px-4 md:pb-[var(--rl-footer-space,84px)] lg:px-5"><div className={`workspace-frame ${(accountType === "master_admin" || network) && !continuousWorkspace ? "rl-workspace-separated" : ""} h-full ${continuousWorkspace?"rounded-[22px] border border-[#b7c0ca] bg-transparent shadow-none dark:border-[#40556a] dark:bg-transparent":"rounded-[22px] border border-[#a9c8e8] bg-[#edf3f8]/80 shadow-[inset_0_1px_0_rgba(255,255,255,.9)] dark:border-white/[.08] dark:bg-[var(--oneui-workspace)] dark:shadow-none"} overflow-hidden pb-[18px]`}>
 
           <div className={customerOnboarding ? "min-w-0" : "workspace-scroll rl-workspace-inset-scroll h-full min-w-0 overflow-y-auto p-3 sm:p-4"}><div className={customerOnboarding ? "" : "rl-workspace-content-end"}>{children}</div></div>
         </div></main>
-        {!customerOnboarding && <footer ref={footerRef} className={`fixed bottom-3 left-3 right-3 z-30 md:left-4 lg:left-5 ${footerGap} ${shellMotion}`}>{network?network.footer:accountType === "master_admin" ? <ServerStatusFooter/> : <div className="flex min-h-[46px] flex-wrap items-center gap-x-5 gap-y-1 rounded-[12px] border border-white/80 bg-[#f9fbfe]/95 px-4 py-1.5 text-[10px] text-slate-500 shadow-[0_10px_28px_rgba(60,88,116,.09)] backdrop-blur-xl dark:border-white/[.10] dark:bg-[var(--oneui-surface)]/95 dark:text-[var(--oneui-muted)] dark:shadow-[0_8px_24px_rgba(0,0,0,.16)]">
+        <footer ref={footerRef} className={`fixed bottom-[max(0.75rem,env(safe-area-inset-bottom))] left-3 right-3 z-30 md:left-4 lg:left-5 ${footerGap} ${shellMotion}`}>
+          <div id="dashboard-status-details" data-expanded={mobileFooterOpen} className="rl-mobile-status-details grid">
+            <div className="min-h-0 min-w-0 max-md:overflow-hidden">
+              <div className="max-md:pb-2">{network?network.footer:accountType === "master_admin" ? <ServerStatusFooter/> : <div className="flex min-h-[46px] flex-wrap items-center gap-x-5 gap-y-1 rounded-[12px] border border-white/80 bg-[#f9fbfe]/95 px-4 py-1.5 text-[10px] text-slate-500 shadow-[0_10px_28px_rgba(60,88,116,.09)] backdrop-blur-xl dark:border-white/[.10] dark:bg-[var(--oneui-surface)]/95 dark:text-[var(--oneui-muted)] dark:shadow-[0_8px_24px_rgba(0,0,0,.16)]">
           <div className="flex items-center gap-2"><Database className="h-4 w-4 text-[#0758e9]" /><span>radius.lord.local</span></div><div className="hidden h-5 w-px bg-slate-200 dark:bg-white/10 sm:block" /><div><span className="font-semibold text-slate-700 dark:text-[var(--oneui-text)]">Ubuntu 22.04.4 LTS</span></div><div className="hidden h-5 w-px bg-slate-200 dark:bg-white/10 md:block" /><div className="hidden items-center gap-2 md:flex"><span>CPU</span><span className="h-1.5 w-16 overflow-hidden rounded-full bg-slate-200 dark:bg-white/10"><span className="block h-full w-[23%] rounded-full bg-[#ffad16]" /></span><b>23%</b></div><div className="hidden items-center gap-2 lg:flex"><span>RAM</span><span className="h-1.5 w-16 overflow-hidden rounded-full bg-slate-200 dark:bg-white/10"><span className="block h-full w-[42%] rounded-full bg-[#1479ff]" /></span><b>42%</b></div><div className="mr-auto flex items-center gap-4"><span className="flex items-center gap-1.5"><span className="h-2 w-2 rounded-full bg-emerald-500" />FreeRADIUS</span><span className="hidden items-center gap-1.5 sm:flex"><span className="h-2 w-2 rounded-full bg-emerald-500" />MySQL</span><span className="font-semibold text-slate-700 dark:text-[var(--oneui-text)]">10:24:45 AM</span></div>
-        </div>}</footer>}
+              </div>}</div>
+            </div>
+          </div>
+          <div className="flex justify-center md:hidden">
+            <ProjectButton variant="secondary" aria-expanded={mobileFooterOpen} aria-controls="dashboard-status-details" onClick={() => setMobileFooterOpen(open => !open)} className="min-h-11 rounded-full bg-white px-4 shadow-sm dark:bg-[var(--oneui-surface)]">
+              <ChevronDown aria-hidden="true" className={`transition-transform motion-reduce:transition-none ${mobileFooterOpen ? "" : "rotate-180"}`} />
+              {mobileFooterOpen ? "إخفاء شريط المعلومات" : "إظهار شريط المعلومات"}
+            </ProjectButton>
+          </div>
+        </footer>
       </div>
+      </Dialog.Root>
 
       <FloatingNotice error={logoutError} onDismiss={()=>setLogoutError("")}/>
       {loggingOut && <TransitionOverlay variant="logout" />}

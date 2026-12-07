@@ -10,6 +10,7 @@ import ProjectDropdown from "@/components/ui/project-dropdown";
 import {ProjectFilterGroup,ProjectFilterChoices} from "@/components/ui/project-filter-panel";
 import BulkSelectionBar from "@/components/ui/bulk-selection-bar";
 import ProjectButton from "@/components/ui/project-button";
+import ProjectDialog from "@/components/ui/project-dialog";
 import NetworkAccessRecovery from "@/components/network-access-recovery";
 import FloatingNotice from "@/components/ui/floating-notice";
 import {ProjectInfoCard,ProjectCardIcon,type InfoCardTone} from "@/components/ui/project-info-card";
@@ -202,6 +203,13 @@ function DatabaseActions({item,copy}:{item:NetworkRow;copy:(value:string)=>void}
 
 const networkReturnKey="lord-radius:master-networks:return";
 
+const defaultNetworkFilters = {
+ subscriptionFilter: "all", readingFilter: "all", serverFilter: "all", validityFilter: "all",
+ requestFilter: "all", tunnelFilter: "all", gatewayFilter: "all", connectionFilter: "all",
+ linkMode: "all", setupFilter: "all",
+};
+type NetworkFilters = typeof defaultNetworkFilters;
+
 type NetworkListReturn = {
  connectionFilter?:string; linkMode?:string; setupFilter?:string;
  query:string; filter:string; filtersOpen:boolean; subscriptionFilter:string; readingFilter:string;
@@ -220,15 +228,21 @@ export default function MasterNetworks({networkId}:{networkId?:number}){
  const [returnScroll,setReturnScroll]=useState<number|null>(null);
  const [items,setItems]=useState<NetworkRow[]>([]),[loading,setLoading]=useState(true),[refreshing,setRefreshing]=useState(false),[error,setError]=useState(""),[revision,setRevision]=useState(0);
  const [now,setNow]=useState(()=>Date.now());
- const [validityFilter,setValidityFilter]=useState("all");
- const [requestFilter,setRequestFilter]=useState("all");
- const [tunnelFilter,setTunnelFilter]=useState("all");
- const [gatewayFilter,setGatewayFilter]=useState("all");
+ const [networkFilters, setNetworkFilters] = useState(defaultNetworkFilters);
+ const [mobileFilters, setMobileFilters] = useState<NetworkFilters | null>(null);
+ const { subscriptionFilter, readingFilter, serverFilter, validityFilter, requestFilter, tunnelFilter, gatewayFilter, connectionFilter, linkMode, setupFilter } = networkFilters;
+ const mobileFiltersOpen = mobileFilters !== null;
+ useEffect(() => {
+  if (!mobileFiltersOpen) return;
+  const widerScreen = window.matchMedia("(min-width: 768px)");
+  const closeOnResize = () => { if (widerScreen.matches) setMobileFilters(null); };
+  widerScreen.addEventListener("change", closeOnResize);
+  return () => widerScreen.removeEventListener("change", closeOnResize);
+ }, [mobileFiltersOpen]);
  useEffect(()=>{const timer=setInterval(()=>setNow(Date.now()),60000);return()=>clearInterval(timer);},[]);
  const [reminderDays,setReminderDays]=useState(7);
  const [hasLoaded,setHasLoaded]=useState(false);
  const [health,setHealth]=useState<Record<number,NetworkHealth>>({});
- const [connectionFilter,setConnectionFilter]=useState("all"),[linkMode,setLinkMode]=useState("all"),[setupFilter,setSetupFilter]=useState("all");
  useEffect(()=>{
   const controller=new AbortController();
   async function readHealth(){
@@ -245,7 +259,6 @@ export default function MasterNetworks({networkId}:{networkId?:number}){
   return()=>{clearInterval(timer);controller.abort();};
  },[revision]);
  const [query,setQuery]=useState(""),[filter,setFilter]=useState("all"),[filtersOpen,setFiltersOpen]=useState(false);
- const [subscriptionFilter,setSubscriptionFilter]=useState("all"),[readingFilter,setReadingFilter]=useState("all"),[serverFilter,setServerFilter]=useState("all");
  const [sort,setSort]=useState("name"),[descending,setDescending]=useState(false),[pageSize,setPageSize]=useState("50"),[page,setPage]=useState(1);
  const {view,setView,selected:selection,setSelected:setSelection,toggle,setAll,selectionMode,setSelectionMode,hydrated}=useCollectionDisplay<number>("master-networks","row");
  useEffect(()=>{
@@ -305,13 +318,13 @@ export default function MasterNetworks({networkId}:{networkId?:number}){
  const comparison=sort==="id"?a.id-b.id:sort==="subscribers"?(a.metrics?.totalSubscribers??-1)-(b.metrics?.totalSubscribers??-1):a.name.localeCompare(b.name,"ar");
  return descending?-comparison:comparison;
  }),[baseItems,filter,sort,descending,reminderDays,now,health]);
- const activeFilters=Number(subscriptionFilter!=="all")+Number(readingFilter!=="all")+Number(serverFilter!=="all")+Number(validityFilter!=="all")+Number(requestFilter!=="all")+Number(tunnelFilter!=="all")+Number(gatewayFilter!=="all")+Number(connectionFilter!=="all")+Number(linkMode!=="all")+Number(setupFilter!=="all");
+ const activeFilters = Object.values(networkFilters).filter((value) => value !== "all").length;
  const effectivePageSize=pageSize==="all"?Math.max(1,filtered.length):Number(pageSize);
  const pageCount=Math.max(1,Math.ceil(filtered.length/effectivePageSize));
  const currentPage=Math.min(page,pageCount);
  const visible=filtered.slice((currentPage-1)*effectivePageSize,currentPage*effectivePageSize);
  const allVisibleSelected=visible.length>0&&visible.every(item=>selection.has(item.id));
- const filterKey=networkFilterKey({query,filter,subscriptionFilter,readingFilter,serverFilter,validityFilter,requestFilter,tunnelFilter,gatewayFilter,pageSize,connectionFilter,linkMode,setupFilter});
+ const filterKey=networkFilterKey({query,filter,pageSize,...networkFilters});
  useEffect(()=>{
   if(lastFilterKey.current!==null&&lastFilterKey.current!==filterKey){
    setPage(1);
@@ -328,10 +341,12 @@ export default function MasterNetworks({networkId}:{networkId?:number}){
    const saved=JSON.parse(raw) as NetworkListReturn;
    lastFilterKey.current=networkFilterKey(saved);
    setQuery(saved.query);setFilter(saved.filter);setFiltersOpen(saved.filtersOpen);
-   setSubscriptionFilter(saved.subscriptionFilter);setReadingFilter(saved.readingFilter);setServerFilter(saved.serverFilter);
-   setValidityFilter(saved.validityFilter);setRequestFilter(saved.requestFilter);setTunnelFilter(saved.tunnelFilter??"all");setGatewayFilter(saved.gatewayFilter??"all");
+   setNetworkFilters({
+    subscriptionFilter:saved.subscriptionFilter??"all",readingFilter:saved.readingFilter??"all",serverFilter:saved.serverFilter??"all",
+    validityFilter:saved.validityFilter??"all",requestFilter:saved.requestFilter??"all",tunnelFilter:saved.tunnelFilter??"all",gatewayFilter:saved.gatewayFilter??"all",
+    connectionFilter:saved.connectionFilter??"all",linkMode:saved.linkMode??"all",setupFilter:saved.setupFilter??"all",
+   });
    setSort(saved.sort);setDescending(saved.descending);setPageSize(saved.pageSize);setPage(saved.page);
-   setConnectionFilter(saved.connectionFilter??"all");setLinkMode(saved.linkMode??"all");setSetupFilter(saved.setupFilter??"all");
    setReturnScroll(saved.scrollTop);
   }catch{/* List navigation still works when session storage is unavailable. */}
  },[networkId]);
@@ -349,8 +364,7 @@ export default function MasterNetworks({networkId}:{networkId?:number}){
 
  function openNetwork(id:number){
   const saved:NetworkListReturn={
-   query,filter,filtersOpen,subscriptionFilter,readingFilter,serverFilter,validityFilter,requestFilter,tunnelFilter,gatewayFilter,
-   sort,descending,pageSize,page:currentPage,connectionFilter,linkMode,setupFilter,
+    query,filter,filtersOpen,sort,descending,pageSize,page:currentPage,...networkFilters,
    scrollTop:listRoot.current?.closest<HTMLElement>(".workspace-scroll")?.scrollTop??0,
   };
   try{sessionStorage.setItem(networkReturnKey,JSON.stringify(saved));}catch{}
@@ -375,9 +389,67 @@ export default function MasterNetworks({networkId}:{networkId?:number}){
   return [...groups.values()].sort((a,b)=>b.affectedNetworks-a.affectedNetworks||a.name.localeCompare(b.name,"ar"));
  },[items]);
  function openGatewayAlert(id:number){
-  setQuery("");setFilter("all");setSubscriptionFilter("all");setReadingFilter("all");setServerFilter("all");setValidityFilter("all");setRequestFilter("all");setTunnelFilter("all");
-  setConnectionFilter("all");setSetupFilter("all");setLinkMode("all");setGatewayFilter("affected:"+id);setFiltersOpen(true);
+  setQuery("");setFilter("all");setNetworkFilters({...defaultNetworkFilters,gatewayFilter:"affected:"+id});setFiltersOpen(true);
  }
+
+ function updateFilterField(key: keyof NetworkFilters, value: string) {
+  if (mobileFiltersOpen) setMobileFilters((current) => current && { ...current, [key]: value });
+  else setNetworkFilters((current) => ({ ...current, [key]: value }));
+ }
+
+ function toggleConnectionFilter(value: string) {
+  setNetworkFilters((current) => ({ ...current, connectionFilter: current.connectionFilter === value ? "all" : value }));
+ }
+ const editableFilters = mobileFilters ?? networkFilters;
+ const filterFields = <>
+   <ProjectFilterGroup icon={CheckCircle2} title="الاشتراك" tone="subscription"><ProjectFilterChoices value={editableFilters.subscriptionFilter} onChange={(value) => updateFilterField("subscriptionFilter", value)} items={[{value:"all",label:"الكل",icon:Layers,accent:"text-blue-500"},{value:"active",label:"نشط",icon:CheckCircle2,accent:"text-emerald-600"},{value:"expired",label:"منتهي",icon:Clock3,accent:"text-amber-600"}]}/></ProjectFilterGroup>
+   <ProjectFilterGroup icon={CalendarClock} title="صلاحية الاشتراك" tone="subscription"><ProjectDropdown compact bareOptionIcons value={editableFilters.validityFilter} onChange={(value) => updateFilterField("validityFilter", value)} options={[{value:"all",label:"كل الاشتراكات"},{value:"current",label:"ساري"},{value:"soon",label:"قريب من الانتهاء"},{value:"expired",label:"منتهي"},{value:"pending",label:"لم يبدأ"},{value:"other",label:"حالة أخرى أو موعد غير محدد"}]}/></ProjectFilterGroup>
+   <ProjectFilterGroup icon={Activity} title="حداثة مؤشرات التشغيل" tone="connection"><ProjectDropdown compact bareOptionIcons value={editableFilters.readingFilter} onChange={(value) => updateFilterField("readingFilter", value)} options={[{value:"all",label:"كل القراءات"},{value:"fresh",label:"قراءة حديثة"},{value:"stale",label:"قديمة أو لم تصل"},{value:"failed",label:"تعذرت آخر قراءة"}]}/></ProjectFilterGroup>
+   <ProjectFilterGroup icon={Router} title="اتصال OpenVPN" tone="connection">
+    <ProjectDropdown compact bareOptionIcons value={editableFilters.tunnelFilter} onChange={(value) => updateFilterField("tunnelFilter", value)} options={[{value:"all",label:"كل حالات الاتصال"},...Object.entries(tunnelLabels).map(([value,status])=>({value,label:status.label,icon:Router}))]}/>
+   </ProjectFilterGroup>
+   <ProjectFilterGroup icon={Server} title="خادم اتصال CHR" tone="server">
+    <ProjectDropdown compact searchable value={editableFilters.gatewayFilter} onChange={(value) => updateFilterField("gatewayFilter", value)} options={[{value:"all",label:"كل خوادم CHR"},...gatewayGroups.flatMap(gateway=>[{value:String(gateway.id),label:gateway.name,icon:Server},{value:"affected:"+gateway.id,label:"المتأثرة على "+gateway.name,icon:AlertTriangle}])]}/>
+   </ProjectFilterGroup>
+   <ProjectFilterGroup icon={Package} title="طلبات الاشتراك" tone="subscription">
+    <ProjectDropdown compact bareOptionIcons value={editableFilters.requestFilter} onChange={(value) => updateFilterField("requestFilter", value)} options={[
+     {value:"all",label:"كل الشبكات"},
+     {value:"renewal",label:"لديها طلب تجديد"},
+     {value:"upgrade",label:"لديها طلب ترقية"},
+    ]}/>
+   </ProjectFilterGroup>
+   <ProjectFilterGroup icon={Database} title="خادم قاعدة البيانات" tone="server"><ProjectDropdown compact bareOptionIcons searchable value={editableFilters.serverFilter} onChange={(value) => updateFilterField("serverFilter", value)} options={serverOptions}/></ProjectFilterGroup>
+   <ProjectFilterGroup icon={Activity} title="صحة الاتصال" tone="connection"><ProjectDropdown compact value={editableFilters.connectionFilter} onChange={(value) => updateFilterField("connectionFilter", value)} options={[{value:"all",label:"كل الحالات"},...Object.entries(healthLabels).map(([value,label])=>({value,label})),...issueOptions.map(({value,label})=>({value:"issue:"+value,label:"سبب المتابعة · "+label}))]}/></ProjectFilterGroup>
+   <ProjectFilterGroup icon={Server} title="حالة البيئة" tone="server"><ProjectDropdown compact value={editableFilters.setupFilter} onChange={(value) => updateFilterField("setupFilter", value)} options={[{value:"all",label:"كل البيئات"},{value:"ready",label:"جاهزة"},{value:"setup",label:"قيد التجهيز"},{value:"failed",label:"متعثرّة"}]}/></ProjectFilterGroup>
+   <ProjectFilterGroup icon={Router} title="طريقة الربط" tone="connection"><ProjectDropdown compact value={editableFilters.linkMode} onChange={(value) => updateFilterField("linkMode", value)} options={[{value:"all",label:"كل الطرق"},{value:"ovpn",label:"OpenVPN"},{value:"direct",label:"ربط مباشر"}]}/></ProjectFilterGroup>
+ </>;
+ const filterLabel = <>
+   <ListFilter aria-hidden="true" className="text-[#547493] dark:text-blue-200" />
+   <span>تصفية</span>
+   {activeFilters > 0 && <span className="rounded-full bg-[#476b8f] px-1.5 text-white">{activeFilters}</span>}
+ </>;
+ const filterButtonLabel = activeFilters ? "تصفية الشبكات، الفلاتر المفعّلة " + activeFilters : "تصفية الشبكات";
+ const filterActions = <>
+   <ProjectDialog
+     open={mobileFiltersOpen}
+     title="تصفية الشبكات"
+     placement="bottom"
+     compact
+     maxHeightClassName="max-h-[85dvh]"
+     onClose={() => setMobileFilters(null)}
+     trigger={<ProjectButton variant="ghost" className="h-9 gap-1 rounded-full px-1.5 py-0 text-[11px] md:hidden" aria-label={filterButtonLabel} onClick={() => setMobileFilters(networkFilters)}>{filterLabel}</ProjectButton>}
+     footer={<>
+       <ProjectButton variant="secondary" className="min-h-11 flex-1" disabled={!Object.values(editableFilters).some((value) => value !== "all")} onClick={() => setMobileFilters(defaultNetworkFilters)}>مسح التصفية</ProjectButton>
+       <ProjectButton className="min-h-11 flex-1" onClick={() => { if (mobileFilters) setNetworkFilters(mobileFilters); setMobileFilters(null); }}>تطبيق</ProjectButton>
+     </>}
+   >
+     <div className="grid min-w-0 items-start gap-4 [&_button]:min-h-11">{filterFields}</div>
+   </ProjectDialog>
+   <ProjectButton variant="ghost" className="hidden h-8 gap-1 rounded-full px-1.5 py-0 text-[11px] md:inline-flex" aria-label={filterButtonLabel} aria-expanded={filtersOpen} aria-controls={filtersOpen ? "master-network-filters" : undefined} onClick={() => setFiltersOpen(value => !value)}>
+     {filterLabel}
+     <ChevronDown aria-hidden="true" className={filtersOpen ? "rotate-180" : ""} />
+   </ProjectButton>
+ </>;
  const states=[
  {value:"all",title:"كل الشبكات",Icon:Layers,tone:"info" as const,ink:"text-blue-700 dark:text-blue-200"},
  {value:"active",title:"نشطة",Icon:CheckCircle2,tone:"success" as const,ink:"text-emerald-700 dark:text-emerald-200"},
@@ -388,7 +460,7 @@ export default function MasterNetworks({networkId}:{networkId?:number}){
  return <div ref={listRoot} dir="rtl" className="space-y-4">
  {networkId&&<div className="flex justify-end"><ProjectButton variant="back" onClick={()=>router.push("/Dashboard/networks")}><ArrowRight aria-hidden="true"/>العودة إلى الشبكات</ProjectButton></div>}
  {!networkId&&<>
- <CollectionToolbar hostingerStyle responsive title="الشبكات" description="حالة الاشتراك والاتصال لكل شبكة" icon={Network} view={view} onViewChange={setView} selectionMode={selectionMode} onSelectionModeChange={value=>{setSelectionMode(value);if(!value)setSelection(new Set());}} selectionAcrossViews showSelectionControl selectionLabel="تحديد الشبكات" allSelected={allVisibleSelected} onToggleAll={()=>setAll(visible.map(item=>item.id),!allVisibleSelected)} query={query} onQueryChange={setQuery} searchPlaceholder="بحث بالاسم، المالك، رقم البيئة أو الرخصة" searchAction={<button type="button" aria-label="تصفية الشبكات" aria-expanded={filtersOpen} aria-controls="master-network-filters" onClick={()=>setFiltersOpen(value=>!value)} className={`group inline-flex h-8 items-center gap-1.5 rounded-full px-2 text-[10px] font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 ${filtersOpen?"bg-[#eaf1f8] text-[#315d8b] dark:bg-blue-500/10 dark:text-blue-200":"text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-white/5"}`}><ListFilter className="h-3.5 w-3.5 text-[#547493]"/><span>تصفية</span>{activeFilters>0&&<span className="rounded-full bg-[#6684a3] px-1.5 text-white">{activeFilters}</span>}<ChevronDown className={`h-3 w-3 ${filtersOpen?"rotate-180":""}`}/></button>} primaryAction={<ProjectButton variant="secondary" disabled={refreshing} onClick={()=>setRevision(value=>value+1)}><RefreshCw className={refreshing?'animate-spin':''}/>تحديث</ProjectButton>}/>
+ <CollectionToolbar hostingerStyle responsive title="الشبكات" description="حالة الاشتراك والاتصال لكل شبكة" icon={Network} view={view} onViewChange={setView} selectionMode={selectionMode} onSelectionModeChange={value=>{setSelectionMode(value);if(!value)setSelection(new Set());}} selectionAcrossViews showSelectionControl selectionLabel="تحديد الشبكات" allSelected={allVisibleSelected} onToggleAll={()=>setAll(visible.map(item=>item.id),!allVisibleSelected)} query={query} onQueryChange={setQuery} searchPlaceholder="بحث بالاسم، المالك، رقم البيئة أو الرخصة" searchAction={filterActions} primaryAction={<ProjectButton variant="secondary" disabled={refreshing} onClick={()=>setRevision(value=>value+1)}><RefreshCw className={refreshing?'animate-spin':''}/>تحديث</ProjectButton>}/>
  {gatewayGroups.some(gateway=>gateway.affectedNetworks>0)&&<section aria-label="تنبيهات خوادم CHR" className="grid items-start gap-4 md:grid-cols-2">
   {gatewayGroups.filter(gateway=>gateway.affectedNetworks>0).map(gateway=><ProjectInfoCard key={gateway.id} tone={gateway.unavailable||gateway.stale?"warning":"danger"} className="min-w-0 space-y-3">
    <h2 className="flex min-w-0 items-center gap-2 font-semibold"><ProjectCardIcon icon={Server} tone={gateway.unavailable||gateway.stale?"warning":"danger"}/><span className="break-words">{gateway.name}</span></h2>
@@ -397,30 +469,11 @@ export default function MasterNetworks({networkId}:{networkId?:number}){
    <ProjectButton variant="secondary" onClick={()=>openGatewayAlert(gateway.id)}><Eye/>عرض الشبكات المتأثرة</ProjectButton>
   </ProjectInfoCard>)}
  </section>}
- {filtersOpen&&<div id="master-network-filters" className="grid items-start gap-3 rounded-2xl border border-slate-200 p-3 dark:border-white/10 sm:grid-cols-2 xl:grid-cols-3">
- <ProjectFilterGroup icon={CheckCircle2} title="الاشتراك" tone="subscription"><ProjectFilterChoices value={subscriptionFilter} onChange={setSubscriptionFilter} items={[{value:"all",label:"الكل",icon:Layers,accent:"text-blue-500"},{value:"active",label:"نشط",icon:CheckCircle2,accent:"text-emerald-600"},{value:"expired",label:"منتهي",icon:Clock3,accent:"text-amber-600"}]}/></ProjectFilterGroup>
- <ProjectFilterGroup icon={CalendarClock} title="صلاحية الاشتراك" tone="subscription"><ProjectDropdown compact bareOptionIcons value={validityFilter} onChange={setValidityFilter} options={[{value:"all",label:"كل الاشتراكات"},{value:"current",label:"ساري"},{value:"soon",label:"قريب من الانتهاء"},{value:"expired",label:"منتهي"},{value:"pending",label:"لم يبدأ"},{value:"other",label:"حالة أخرى أو موعد غير محدد"}]}/></ProjectFilterGroup>
- <ProjectFilterGroup icon={Activity} title="حداثة مؤشرات التشغيل" tone="connection"><ProjectDropdown compact bareOptionIcons value={readingFilter} onChange={setReadingFilter} options={[{value:"all",label:"كل القراءات"},{value:"fresh",label:"قراءة حديثة"},{value:"stale",label:"قديمة أو لم تصل"},{value:"failed",label:"تعذرت آخر قراءة"}]}/></ProjectFilterGroup>
- <ProjectFilterGroup icon={Router} title="اتصال OpenVPN" tone="connection">
-  <ProjectDropdown compact bareOptionIcons value={tunnelFilter} onChange={setTunnelFilter} options={[{value:"all",label:"كل حالات الاتصال"},...Object.entries(tunnelLabels).map(([value,status])=>({value,label:status.label,icon:Router}))]}/>
- </ProjectFilterGroup>
- <ProjectFilterGroup icon={Server} title="خادم اتصال CHR" tone="server">
-  <ProjectDropdown compact searchable value={gatewayFilter} onChange={setGatewayFilter} options={[{value:"all",label:"كل خوادم CHR"},...gatewayGroups.flatMap(gateway=>[{value:String(gateway.id),label:gateway.name,icon:Server},{value:"affected:"+gateway.id,label:"المتأثرة على "+gateway.name,icon:AlertTriangle}])]}/>
- </ProjectFilterGroup>
- <ProjectFilterGroup icon={Package} title="طلبات الاشتراك" tone="subscription">
-  <ProjectDropdown compact bareOptionIcons value={requestFilter} onChange={setRequestFilter} options={[
-   {value:"all",label:"كل الشبكات"},
-   {value:"renewal",label:"لديها طلب تجديد"},
-   {value:"upgrade",label:"لديها طلب ترقية"},
-  ]}/>
- </ProjectFilterGroup>
- <ProjectFilterGroup icon={Database} title="خادم قاعدة البيانات" tone="server"><ProjectDropdown compact bareOptionIcons searchable value={serverFilter} onChange={setServerFilter} options={serverOptions}/></ProjectFilterGroup>
- <ProjectFilterGroup icon={Activity} title="صحة الاتصال" tone="connection"><ProjectDropdown compact value={connectionFilter} onChange={setConnectionFilter} options={[{value:"all",label:"كل الحالات"},...Object.entries(healthLabels).map(([value,label])=>({value,label})),...issueOptions.map(({value,label})=>({value:"issue:"+value,label:"سبب المتابعة · "+label}))]}/></ProjectFilterGroup>
- <ProjectFilterGroup icon={Server} title="حالة البيئة" tone="server"><ProjectDropdown compact value={setupFilter} onChange={setSetupFilter} options={[{value:"all",label:"كل البيئات"},{value:"ready",label:"جاهزة"},{value:"setup",label:"قيد التجهيز"},{value:"failed",label:"متعثرّة"}]}/></ProjectFilterGroup>
- <ProjectFilterGroup icon={Router} title="طريقة الربط" tone="connection"><ProjectDropdown compact value={linkMode} onChange={setLinkMode} options={[{value:"all",label:"كل الطرق"},{value:"ovpn",label:"OpenVPN"},{value:"direct",label:"ربط مباشر"}]}/></ProjectFilterGroup>
- {(activeFilters>0||query||filter!=="all")&&<ProjectButton variant="ghost" onClick={()=>{setSubscriptionFilter("all");setReadingFilter("all");setServerFilter("all");setValidityFilter("all");setRequestFilter("all");setTunnelFilter("all");setGatewayFilter("all");setConnectionFilter("all");setSetupFilter("all");setLinkMode("all");setQuery("");setFilter("all");}}>مسح التصفية</ProjectButton>}
- </div>}
- <div className="flex flex-wrap gap-2"><ProjectButton variant="secondary" aria-pressed={filter==="follow-up"} onClick={()=>setFilter(filter==="follow-up"?"all":"follow-up")}>تحتاج انتباهًا</ProjectButton><ProjectButton variant="secondary" aria-pressed={connectionFilter==="setup"} onClick={()=>setConnectionFilter(connectionFilter==="setup"?"all":"setup")}>قيد التجهيز</ProjectButton><ProjectButton variant="secondary" aria-pressed={connectionFilter==="empty"} onClick={()=>setConnectionFilter(connectionFilter==="empty"?"all":"empty")}>لا توجد أجهزة NAS</ProjectButton></div>
+  {filtersOpen && !mobileFiltersOpen && <div id="master-network-filters" className="hidden min-w-0 items-start gap-4 rounded-2xl border border-slate-200 p-3 dark:border-white/10 md:grid md:grid-cols-2 xl:grid-cols-3">
+    {filterFields}
+    {(activeFilters > 0 || query || filter !== "all") && <ProjectButton variant="ghost" onClick={() => { setNetworkFilters(defaultNetworkFilters); setQuery(""); setFilter("all"); }}>مسح التصفية</ProjectButton>}
+  </div>}
+ <div className="flex flex-wrap gap-2"><ProjectButton variant="secondary" aria-pressed={filter==="follow-up"} onClick={()=>setFilter(filter==="follow-up"?"all":"follow-up")}>تحتاج انتباهًا</ProjectButton><ProjectButton variant="secondary" aria-pressed={connectionFilter==="setup"} onClick={()=>toggleConnectionFilter("setup")}>قيد التجهيز</ProjectButton><ProjectButton variant="secondary" aria-pressed={connectionFilter==="empty"} onClick={()=>toggleConnectionFilter("empty")}>لا توجد أجهزة NAS</ProjectButton></div>
  <div role="group" aria-label="تصفية حسب حالة الشبكة" className="grid items-stretch gap-4 min-[480px]:grid-cols-2 md:grid-cols-3 xl:grid-cols-5">
  {states.map(({value,title,Icon,tone,ink})=>{const count=value==="all"?baseItems.length:baseItems.filter(item=>operationalState(item,reminderDays,now)===value).length,percent=baseItems.length?Math.round(count/baseItems.length*100):0;
  return <ProjectButton key={value} variant="secondary" aria-pressed={filter===value} onClick={()=>setFilter(current=>current===value?"all":value)} className="group !h-auto !min-h-0 !w-full !justify-start !rounded-[18px] !border-0 !bg-transparent !p-0 !shadow-none">
@@ -435,7 +488,7 @@ export default function MasterNetworks({networkId}:{networkId?:number}){
  <div className="flex min-w-0 flex-wrap items-center gap-2 border-t border-slate-200/70 pt-3 dark:border-white/10 lg:border-r lg:border-t-0 lg:pr-3 lg:pt-0"><span className="flex items-center gap-1.5 text-[11px]"><ArrowUpDown className="size-4"/>الترتيب</span><ProjectDropdown compact bareOptionIcons className="min-w-0 flex-1 lg:max-w-[260px]" value={sort} onChange={setSort} options={[{value:"expiry",label:"موعد انتهاء الاشتراك",icon:CalendarClock},{value:"name",label:"اسم الشبكة",icon:Network},{value:"id",label:"معرّف الشبكة",icon:Hash},{value:"subscribers",label:"عدد مشتركي PPPoE",icon:Users}]}/><ProjectButton variant="secondary" size="icon" aria-label={descending?"ترتيب تصاعدي":"ترتيب تنازلي"} onClick={()=>setDescending(value=>!value)}><ArrowUpDown className="h-4 w-4"/></ProjectButton></div>
  <div className="flex min-w-0 items-center justify-between gap-2 border-t border-slate-200/70 pt-3 dark:border-white/10 lg:border-r lg:border-t-0 lg:pr-3 lg:pt-0"><span className="inline-flex min-w-0 items-center gap-1.5 whitespace-nowrap text-[11px] font-medium text-slate-600 dark:text-slate-300"><Rows3 aria-hidden="true" className="h-4 w-4 shrink-0"/>عدد العناصر</span><ProjectDropdown bareOptionIcons value={pageSize} onChange={setPageSize} compact className="w-[124px] max-w-full" placeholder="العدد" options={[{value:"50",label:"50 عنصرًا"},{value:"100",label:"100 عنصر"},{value:"150",label:"150 عنصر"},{value:"all",label:"كل النتائج"}]}/></div>
  </div>
- {gatewayFilter!=="all"&&<div className="flex flex-wrap items-center gap-2 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs dark:border-amber-400/20 dark:bg-amber-500/10"><Server className="size-4 text-amber-600"/><span>{gatewayFilter.startsWith("affected:")?"الشبكات المتأثرة على ":"الشبكات المرتبطة بـ "}{gatewayGroups.find(gateway=>gateway.id===Number(gatewayFilter.replace("affected:","")))?.name??"CHR"}</span><ProjectButton variant="ghost" onClick={()=>setGatewayFilter("all")}><X/>مسح</ProjectButton></div>}
+ {gatewayFilter!=="all"&&<div className="flex flex-wrap items-center gap-2 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs dark:border-amber-400/20 dark:bg-amber-500/10"><Server className="size-4 text-amber-600"/><span>{gatewayFilter.startsWith("affected:")?"الشبكات المتأثرة على ":"الشبكات المرتبطة بـ "}{gatewayGroups.find(gateway=>gateway.id===Number(gatewayFilter.replace("affected:","")))?.name??"CHR"}</span><ProjectButton variant="ghost" onClick={()=>setNetworkFilters((current) => ({ ...current, gatewayFilter: "all" }))}><X/>مسح</ProjectButton></div>}
  <BulkSelectionBar count={selection.size} noun="الشبكات" allSelected={allVisibleSelected} onToggleAll={()=>setAll(visible.map(item=>item.id),!allVisibleSelected)} onClearSelection={()=>setSelection(new Set())}/>
  {hasLoaded&&error&&<ProjectInfoCard tone="warning" role="status">تعذر تحديث القائمة. تُعرض آخر بيانات متاحة.</ProjectInfoCard>}
  {loading?<CollectionState loading>جارٍ تحميل الشبكات…</CollectionState>:error&&!hasLoaded?<CollectionState><p role="alert">{error}</p><ProjectButton onClick={()=>setRevision(value=>value+1)}>إعادة المحاولة</ProjectButton></CollectionState>:!filtered.length?<CollectionState>لا توجد شبكات مطابقة.</CollectionState>:<CollectionGrid className={view==="row"?"!grid-cols-1":""}>{visible.map(item=>{

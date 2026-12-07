@@ -5,23 +5,32 @@
   transition-duration: var(--rl-sidebar-duration);
   transition-timing-function: var(--rl-sidebar-easing);
 }
-.rl-mobile-sidebar {
-  visibility: hidden;
-  pointer-events: none;
-  transition: visibility 0s var(--rl-sidebar-duration);
+@keyframes rl-mobile-nav-backdrop-in { from { opacity: 0; } to { opacity: 1; } }
+@keyframes rl-mobile-nav-backdrop-out { from { opacity: 1; } to { opacity: 0; } }
+@keyframes rl-mobile-nav-in { from { transform: translateX(calc(100% + 12px)); } to { transform: translateX(0); } }
+@keyframes rl-mobile-nav-out { from { transform: translateX(0); } to { transform: translateX(calc(100% + 12px)); } }
+.rl-mobile-sidebar-backdrop[data-state="open"] { animation: rl-mobile-nav-backdrop-in 280ms var(--rl-sidebar-easing) both; }
+.rl-mobile-sidebar-backdrop[data-state="closed"] { animation: rl-mobile-nav-backdrop-out 280ms var(--rl-sidebar-easing) both; }
+.rl-mobile-sidebar-panel[data-state="open"] { animation: rl-mobile-nav-in 280ms var(--rl-sidebar-easing) both; }
+.rl-mobile-sidebar-panel[data-state="closed"] { animation: rl-mobile-nav-out 280ms var(--rl-sidebar-easing) both; }
+
+@media (max-width: 767.98px) {
+  .rl-mobile-status-details {
+    grid-template-rows: 0fr;
+    opacity: 0;
+    visibility: hidden;
+    transition: grid-template-rows 240ms ease, opacity 240ms ease, visibility 0s 240ms;
+  }
+  .rl-mobile-status-details[data-expanded="true"] {
+    grid-template-rows: 1fr;
+    opacity: 1;
+    visibility: visible;
+    transition-delay: 0s;
+  }
 }
-.rl-mobile-sidebar[data-open="true"] {
-  visibility: visible;
-  pointer-events: auto;
-  transition-delay: 0s;
-}
-.rl-mobile-sidebar-backdrop { opacity: 0; transition: opacity var(--rl-sidebar-duration) var(--rl-sidebar-easing); }
-.rl-mobile-sidebar-panel { transform: translateX(calc(100% + 24px)); transition: transform var(--rl-sidebar-duration) var(--rl-sidebar-easing); }
-.rl-mobile-sidebar[data-open="true"] .rl-mobile-sidebar-backdrop { opacity: 1; }
-.rl-mobile-sidebar[data-open="true"] .rl-mobile-sidebar-panel { transform: translateX(0); }
 @media (prefers-reduced-motion: reduce) {
   .dashboard-shell-root .rl-sidebar-motion,
-  .rl-mobile-sidebar,
+  .rl-mobile-status-details { transition: none !important; }
   .rl-mobile-sidebar-backdrop,
-  .rl-mobile-sidebar-panel { transition: none; }
+  .rl-mobile-sidebar-panel { animation: none !important; }
 }

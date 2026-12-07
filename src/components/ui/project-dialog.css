@@ -6,6 +6,10 @@
 .rl-dialog-overlay[data-state="closed"] { animation: rl-dialog-backdrop-out 280ms ease-in-out both; }
 .rl-dialog-panel[data-state="open"] { animation: rl-dialog-in 280ms ease-in-out both; }
 .rl-dialog-panel[data-state="closed"] { animation: rl-dialog-out 280ms ease-in-out both; pointer-events: none; }
+@keyframes rl-dialog-sheet-in { from { transform: translateY(100%); } to { transform: translateY(0); } }
+@keyframes rl-dialog-sheet-out { from { transform: translateY(0); } to { transform: translateY(100%); } }
+.rl-dialog-panel[data-placement="bottom"][data-state="open"] { animation-name: rl-dialog-sheet-in; }
+.rl-dialog-panel[data-placement="bottom"][data-state="closed"] { animation-name: rl-dialog-sheet-out; }
 @media (prefers-reduced-motion: reduce) { .rl-dialog-overlay, .rl-dialog-panel { animation: none !important; } }
 
 .rl-dialog-panel { box-shadow: 0 0 0 1px rgba(148,163,184,.28), 0 0 0 6px rgba(255,255,255,.08), 0 32px 90px -16px rgba(0,0,0,.6); }
