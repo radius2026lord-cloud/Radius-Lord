@@ -41,8 +41,10 @@ export function sharedOvpnRealms():Map<number,string>{
  if(!setting)return realms;
  for(const entry of setting.split(',')){
   const match=/^([1-9][0-9]*):([a-z][a-z0-9-]{0,62})$/.exec(entry.trim());
-  if(!match||!Number.isSafeInteger(Number(match[1]))||realms.has(Number(match[1]))||[...realms.values()].includes(match[2]))fail('RADIUS_REALM_INVALID');
-  realms.set(Number(match[1]),match[2]);
+  if(!match)return fail('RADIUS_REALM_INVALID');
+  const environmentId=Number(match[1]),realm=match[2];
+  if(!Number.isSafeInteger(environmentId)||realms.has(environmentId)||[...realms.values()].includes(realm))fail('RADIUS_REALM_INVALID');
+  realms.set(environmentId,realm);
  }
  return realms;
 }
