@@ -530,11 +530,11 @@ class Console:
         self.validated = None
         return branch
 
-    def repository(self, project, require_clean=True):
+    def repository(self, project, require_clean=True, *, require_branch=True):
         project = str(pathlib.Path(project).resolve())
         if self.run(['git', 'rev-parse', '--show-toplevel'], project).replace('\\', '/').casefold() != project.replace('\\', '/').casefold():
             raise RuntimeError('اختر جذر مستودع المشروع')
-        if self.run(['git', 'branch', '--show-current'], project) != self.project_branch(project):
+        if require_branch and self.run(['git', 'branch', '--show-current'], project) != self.project_branch(project):
             raise RuntimeError('افتح الفرع المحلي المختار في الضبط: ' + self.project_branch(project))
         if self.run(['git', 'remote', 'get-url', 'origin'], project) not in ORIGINS:
             raise RuntimeError('origin ليس مستودع Radius Lord المعتمد')
@@ -644,6 +644,19 @@ class Console:
         self.events.put(('log', 'GitHub · ربط مصادقة Git عبر HTTPS بالحساب.\n'))
         self.run([cli, 'auth', 'setup-git', '--hostname', 'github.com'], timeout=30)
         self.check_github(project, key, version, changes)
+
+    def list_github_branches(self, project):
+        project = self.repository(project, require_clean=False, require_branch=False)
+        prefix = 'refs/heads/'
+        output = self.run(['git', 'ls-remote', '--heads', 'origin'], project,
+                          timeout=60, env=self.github_environment())
+        branches = []
+        for line in output.splitlines():
+            _, _, ref = line.partition('\t')
+            if ref.startswith(prefix):
+                branches.append(ref.removeprefix(prefix))
+        self.events.put(('github-branches', sorted(set(branches))))
+        self.events.put(('log', f'GitHub · عدد الفروع المتاحة: {len(branches)}\n'))
 
     def github_head(self, project):
         ref = 'refs/heads/' + self.project_branch(project)

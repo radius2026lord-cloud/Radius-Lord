@@ -472,7 +472,7 @@ class Bridge(QObject):
                 self.send_event('log', 'لم يبدأ الأمر '+action+': انتظر اكتمال العملية الجارية\n')
                 self.send_event('error', 'انتظر اكتمال العملية الجارية')
                 return
-            local_actions = {'inspect','setup-scan','setup-agent-service','create-key','install-key','agent','choose-project','choose-key','save-settings','push-github','pull','build','terminal','copy-deploy-command','github-login','github-check'}
+            local_actions = {'inspect','setup-scan','setup-agent-service','create-key','install-key','agent','choose-project','choose-key','save-settings','push-github','pull','build','terminal','copy-deploy-command','github-login','github-check','github-branches'}
             if not self.connection_ready and action not in local_actions:
                 raise ValueError('نفّذ فحص الاتصال بنجاح أولًا لإتاحة العمليات')
             if action == 'resume-pending':
@@ -499,6 +499,10 @@ class Bridge(QObject):
                 self.send_event('project-branch', self.core.project_branch(self.core.project.get()))
             if settings_changed or action == 'save-settings':
                 self.core.save_preferences()
+            if action == 'github-branches':
+                project = self.core.project.get()
+                self.start(action, lambda: self.core.list_github_branches(project))
+                return
             if action == 'setup-scan':
                 self.start(action, self.scan_setup)
                 return
