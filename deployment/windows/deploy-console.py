@@ -69,6 +69,7 @@ class Console:
         root.geometry('%dx%d' % (min(1260, root.winfo_screenwidth() - 60), max(700, min(940, root.winfo_screenheight() - 90))))
         root.minsize(900, 700)
         self.dark = bool(preferences.get('dark', True))
+        self.project_branches = preferences.get('project_branches', {})
         self.project = tk.StringVar(value=preferences.get('project', str(pathlib.Path(__file__).resolve().parents[2])))
         self.key = tk.StringVar(value=preferences.get('key', str(pathlib.Path.home() / '.ssh/id_ed25519_radius_lord')))
         self.version = tk.StringVar(value=preferences.get('version', 'v1.0.4'))
@@ -510,12 +511,31 @@ class Console:
             raise CommandFailure(args[0], code, text)
         return text.strip()
 
+    @staticmethod
+    def project_key(project):
+        return os.path.normcase(str(pathlib.Path(project).resolve()))
+
+    def project_branch(self, project):
+        return self.project_branches.get(self.project_key(project), BRANCH)
+
+    def set_project_branch(self, project, branch):
+        if not isinstance(branch, str) or not branch.strip() or len(branch) > 255 or branch.startswith('-'):
+            raise ValueError('أدخل اسم فرع Git صالحًا')
+        branch = branch.strip()
+        result = subprocess.run(['git', 'check-ref-format', 'refs/heads/' + branch],
+                                capture_output=True, timeout=5, creationflags=NO_WINDOW)
+        if result.returncode or branch.startswith('-') or branch == 'HEAD':
+            raise ValueError('أدخل اسم فرع Git صالحًا')
+        self.project_branches[self.project_key(project)] = branch
+        self.validated = None
+        return branch
+
     def repository(self, project, require_clean=True):
         project = str(pathlib.Path(project).resolve())
         if self.run(['git', 'rev-parse', '--show-toplevel'], project).replace('\\', '/').casefold() != project.replace('\\', '/').casefold():
             raise RuntimeError('اختر جذر مستودع المشروع')
-        if self.run(['git', 'branch', '--show-current'], project) != BRANCH:
-            raise RuntimeError('الفرع المحلي ليس الفرع المعتمد')
+        if self.run(['git', 'branch', '--show-current'], project) != self.project_branch(project):
+            raise RuntimeError('افتح الفرع المحلي المختار في الضبط: ' + self.project_branch(project))
         if self.run(['git', 'remote', 'get-url', 'origin'], project) not in ORIGINS:
             raise RuntimeError('origin ليس مستودع Radius Lord المعتمد')
         if require_clean and self.run(['git', 'status', '--porcelain', '--untracked-files=normal'], project):
@@ -626,7 +646,7 @@ class Console:
         self.check_github(project, key, version, changes)
 
     def github_head(self, project):
-        ref = 'refs/heads/' + BRANCH
+        ref = 'refs/heads/' + self.project_branch(project)
         fields = self.run(['git', 'ls-remote', '--exit-code', 'origin', ref], project, timeout=60, env=self.github_environment()).split()
         if len(fields) != 2 or fields[1] != ref or not re.fullmatch(r'[a-f0-9]{40}', fields[0]):
             raise RuntimeError('تعذر تحديد commit الفرع على GitHub')
@@ -656,7 +676,7 @@ class Console:
             self.run(['git', 'commit', '-m', changes], project, stream=True)
         self.repository(project)
         self.validated = None
-        self.run(['git', 'push', 'origin', 'HEAD:refs/heads/' + BRANCH], project, stream=True, timeout=300, env=self.github_environment())
+        self.run(['git', 'push', 'origin', 'HEAD:refs/heads/' + self.project_branch(project)], project, stream=True, timeout=300, env=self.github_environment())
         commit = self.synchronized_commit(project)
         self.events.put(('log', 'تطابق Windows وGitHub عند ' + commit + '\n'))
 
@@ -665,7 +685,7 @@ class Console:
         project = self.repository(project)
         self.validated = None
         self.events.put(('log', 'جلب GitHub · تنزيل التغييرات وتحديث الفرع.\n'))
-        self.run(['git', 'pull', '--ff-only', 'origin', BRANCH], project, stream=True, timeout=300, env=self.github_environment())
+        self.run(['git', 'pull', '--ff-only', 'origin', self.project_branch(project)], project, stream=True, timeout=300, env=self.github_environment())
         self.events.put(('log', 'جلب GitHub · مقارنة معرّف commit المحلي بالفرع البعيد.\n'))
         self.events.put(('log', 'تطابق Windows وGitHub عند ' + self.synchronized_commit(project) + '\n'))
 
@@ -727,7 +747,7 @@ git -C "$stage" push "$repo" "$ref"
 """
         payload = base64.b64encode(script.encode('utf-8')).decode('ascii')
         return commit, 'bash -c "$(printf %s ' + payload + ' | base64 -d)" -- ' + ' '.join(
-            shlex.quote(value) for value in (version, commit, manifest, 'refs/heads/' + BRANCH))
+            shlex.quote(value) for value in (version, commit, manifest, 'refs/heads/' + self.project_branch(project)))
 
     def publish(self, project, key, version, changes, *, expected_commit=None):
         commit, command = self.deploy_command(project, version, changes)
@@ -820,7 +840,7 @@ git -C "$stage" push "$repo" "$ref"
     def save_preferences(self):
         PREFERENCES.parent.mkdir(parents=True, exist_ok=True)
         value = {'host': HOST, 'port': PORT, 'user': USER, 'project': self.project.get(),
-                 'key': self.key.get(), 'version': self.version.get(), 'dark': self.dark}
+                 'project_branches': self.project_branches, 'key': self.key.get(), 'version': self.version.get(), 'dark': self.dark}
         temporary = PREFERENCES.with_suffix('.tmp')
         temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding='utf-8')
         os.replace(temporary, PREFERENCES)

@@ -109,6 +109,7 @@ class Operations(legacy.Console):
             prefs = json.loads(legacy.PREFERENCES.read_text(encoding='utf-8'))
         except (OSError, ValueError):
             prefs = {}
+        self.project_branches = prefs.get('project_branches', {})
         self.project = Value(prefs.get('project', str(HERE.parents[1])))
         self.key = Value(prefs.get('key', str(pathlib.Path.home() / '.ssh/id_ed25519_radius_lord')))
         self.version = Value('')
@@ -387,7 +388,7 @@ class Bridge(QObject):
         # Deliver init independently of local database access. The frontend then
         # requests the normal guarded inspection slot; startup errors stay visible.
         self.send_event('init', {'host': legacy.HOST, 'port': legacy.PORT, 'user': legacy.USER,
-                          'branch': legacy.BRANCH, 'project': self.core.project.get(), 'key': self.core.key.get(),
+                          'branch': self.core.project_branch(self.core.project.get()), 'project': self.core.project.get(), 'key': self.core.key.get(),
                           'version': self.core.version.get(), 'dark': self.core.dark, 'desktopRevision': 'review-16'})
         self.send_event('access', self.connection_ready)
         if not self.startup_checked:
@@ -477,6 +478,12 @@ class Bridge(QObject):
             if action == 'resume-pending':
                 self.start(action, self.resume_pending)
                 return
+            previous_project = self.core.project.get()
+            if action == 'save-settings' and 'projectBranch' in data:
+                project = data.get('project', previous_project)
+                if not isinstance(project, str) or not project.strip() or len(project) > 4096:
+                    raise ValueError('اختر مجلد المشروع أولًا')
+                self.core.set_project_branch(project.strip(), data['projectBranch'])
             settings_changed = False
             for name in ('project', 'key', 'version', 'changes'):
                 if name in data:
@@ -488,6 +495,8 @@ class Bridge(QObject):
                             self.connection_ready = False
                             self.send_event('access', False)
                     getattr(self.core, name).set(data[name].strip())
+            if previous_project != self.core.project.get() or action == 'save-settings':
+                self.send_event('project-branch', self.core.project_branch(self.core.project.get()))
             if settings_changed or action == 'save-settings':
                 self.core.save_preferences()
             if action == 'setup-scan':
@@ -513,6 +522,11 @@ class Bridge(QObject):
                 return
             if not self.connection_ready and action not in local_actions:
                 raise ValueError('تغيّر إعداد الاتصال؛ أعد فحص الاتصال أولًا')
+            branch = self.core.project_branch(self.core.project.get())
+            if (action in {'pull', 'push-github', 'publish', 'readiness', 'verify-release', 'build',
+                           'copy-deploy-command', 'github-check', 'github-login'}
+                    and 'projectBranch' in data and data['projectBranch'] != branch):
+                raise ValueError('احفظ فرع المشروع في الضبط قبل تنفيذ العملية')
             args = (self.core.project.get(), self.core.key.get(), self.core.version.get(), self.core.changes.get())
             if action == 'copy-deploy-command':
                 def prepare_command():
@@ -520,7 +534,7 @@ class Bridge(QObject):
                     self.core.events.put(('deploy-command', command))
                 self.start(action, prepare_command)
                 return
-            if action == 'push-github' and not self.confirm('الرفع إلى GitHub', 'رفع التعديلات المجهزة في Git إلى الفرع المعتمد؟'):
+            if action == 'push-github' and not self.confirm('الرفع إلى GitHub', f'رفع التعديلات المجهزة في Git إلى الفرع {branch}؟'):
                 self.send_event('log', 'أُلغي الرفع إلى GitHub.\n')
                 return
             actions = {'github-login': self.core.login_github, 'github-check': self.core.check_github, 'inspect': self.inspect_setup, 'terminal': self.core.terminal,
