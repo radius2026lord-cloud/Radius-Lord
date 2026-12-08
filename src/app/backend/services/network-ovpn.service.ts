@@ -1,6 +1,6 @@
 import {isIP} from 'net';
 import {matchesNasRadiusClient} from './nas-diagnostics.service';
-import {ensureNasRadiusNoNat} from './nas-radius-no-nat.service';
+import {ensureNasRadiusNoNat,sharedOvpnRealm} from './nas-radius-no-nat.service';
 import {nasLicensePrefix,nasLicenseName,isLicenseNasName,namedNasOvpnName,ownsNamedNasOvpnName} from './nas-resource-identity.service';
 import {reserveDirectNasEndpoint} from './nas-direct-endpoint.service';
 import {assertNasResourceScope,nasResourceTag,nasRelayTags} from './nas-resource-scope.service';
@@ -257,7 +257,7 @@ export async function networkNasScript(central:PoolConnection,app:mysql.Connecti
  try{const directPath=await probeNasApiTcp(String(row.tunnel_address),Number(row.api_port));if(isPrivateIpv4(directPath.sourceAddress))row.api_direct_source_address=directPath.sourceAddress;}catch(error){const diagnostic=(error as Error&{diagnostics?:{sourceAddress?:string}}).diagnostics;if((error as Error).message==='NAS_API_TCP_REFUSED'&&diagnostic?.sourceAddress&&isPrivateIpv4(diagnostic.sourceAddress))row.api_direct_source_address=diagnostic.sourceAddress;}
  const coaPort=Number(row.coa_port),apiPort=Number(row.api_port),apiGatewaySource=String(row.api_tunnel_source_address??''),apiDirectSource=String(row.api_direct_source_address??'');if(!Number.isInteger(coaPort)||coaPort<1||coaPort>65535||!Number.isInteger(apiPort)||apiPort<1||apiPort>65535)fail('NAS_COA_PORT_INVALID');if(!isIpv4(apiGatewaySource)||apiDirectSource&&!isPrivateIpv4(apiDirectSource))fail('NAS_OVPN_SERVER_ADDRESS_INVALID');const apiSources=Array.from(new Set([apiGatewaySource,...(apiDirectSource?[apiDirectSource]:[])])),apiAllowedAddresses=apiSources.map((address:string)=>address+'/32').join(',');const radiusServices=String(row.radius_services||'ppp').split(',').filter((service:string)=>service==='ppp'||service==='hotspot');if(!radiusServices.length)fail('NAS_SERVICES_INVALID');
  assertNasResourceScope(c,scope,nasId);
- const name=c.certificateName,nasComment='Lord_Radius',legacyScopeTag=nasResourceTag(Number(scope.environment_id),nasId),telemetryUrl=new URL(`/api/network/${encodeURIComponent(scope.slug)}/nas/${nasId}/telemetry`,env.FRONTEND_URL).toString(),telemetryName='rl_env_'+Number(scope.environment_id)+'_nas_'+nasId+'_metrics',apiGroup='full',apiUsername=String(row.api_username),apiPassword=decryptProvisioningSecret(row.api_password_encrypted);
+ const name=c.certificateName,nasComment='LORD_RADIUS',legacyScopeTag=nasResourceTag(Number(scope.environment_id),nasId),telemetryUrl=new URL(`/api/network/${encodeURIComponent(scope.slug)}/nas/${nasId}/telemetry`,env.FRONTEND_URL).toString(),telemetryName='rl_env_'+Number(scope.environment_id)+'_nas_'+nasId+'_metrics',apiGroup='full',apiUsername=String(row.api_username),apiPassword=decryptProvisioningSecret(row.api_password_encrypted);
  const tagClientCertificate=(id:string)=>[
   ':local rlCertTag '+ros(name+'-client'),
   ':local rlCertNameIds [/certificate find where name=$rlCertTag]',
@@ -268,23 +268,24 @@ export async function networkNasScript(central:PoolConnection,app:mysql.Connecti
  const telemetrySetup=['# Lord_Radius: adopt a legacy metrics job only when its exact telemetry endpoint matches',
  ':local legacyMetricIds [/system script find where name='+ros('rl_nas_'+nasId+'_metrics')+' and (comment="Lord_Rdius-Cloud" or comment="Lord_Radius")]',
  ':foreach oldId in=$legacyMetricIds do={ :local oldSource [:tostr [/system script get $oldId source]]; :if ([:typeof [:find $oldSource '+ros(telemetryUrl)+']] != "nil") do={ /system scheduler remove [find where name='+ros('rl_nas_'+nasId+'_metrics')+' and (comment="Lord_Rdius-Cloud" or comment="Lord_Radius")]; /system script remove $oldId } }',
- '# Lord_Radius: remove this environment metrics job; monitoring now uses API', '/system scheduler remove [find where name='+ros(telemetryName)+' and (comment=$rlLegacyScopeTag or comment=$rlScopeTag or comment="Lord_Rdius-Cloud")]', '/system script remove [find where name='+ros(telemetryName)+' and (comment=$rlLegacyScopeTag or comment=$rlScopeTag or comment="Lord_Rdius-Cloud")]'];
+ '# Lord_Radius: remove this environment metrics job; monitoring now uses API', '/system scheduler remove [find where name='+ros(telemetryName)+' and (comment=$rlLegacyScopeTag or comment=$rlScopeTag or comment="Lord_Radius" or comment="Lord_Rdius-Cloud")]', '/system script remove [find where name='+ros(telemetryName)+' and (comment=$rlLegacyScopeTag or comment=$rlScopeTag or comment="Lord_Radius" or comment="Lord_Rdius-Cloud")]'];
  if(!c.radiusConfigured)fail('NAS_RADIUS_NOT_READY');
  if(!isIpv4(String(row.radius_server_address))||String(row.radius_server_address).startsWith('127.')||row.radius_server_address==='0.0.0.0')fail('NAS_RADIUS_ADDRESS_REQUIRED');
  const coaComment=ros(nasComment),coaFirewall='/ip firewall filter add chain=input action=accept protocol=udp src-address='+ros(row.radius_server_address+'/32')+' dst-port='+coaPort+' in-interface=$ovpnName comment='+coaComment+' place-before=0',apiFirewalls=apiSources.map((address:string)=>'/ip firewall filter add chain=input action=accept protocol=tcp src-address='+ros(address+'/32')+' dst-port='+apiPort+' in-interface=$ovpnName comment='+coaComment+' place-before=0');
- const coaUpdate=['/ip firewall filter remove [find where (comment="Lord_Radius" or comment="Lord_Rdius-Cloud") and in-interface=$ovpnName]','/ip firewall filter remove [find where comment=$rlLegacyScopeTag and in-interface=$ovpnName]',coaFirewall,...apiFirewalls];
- const apiSetup=['# Lord_Radius: bind the managed API account to RouterOS built-in full group','# Lord_Radius: create or update only the application-owned API user',':local apiUserIds [/user find where name='+ros(apiUsername)+']',':if ([:len $apiUserIds] > 1) do={ :error "Lord_Radius API user is ambiguous" }',':if ([:len $apiUserIds] = 0) do={ /user add name='+ros(apiUsername)+' group='+ros(apiGroup)+' password='+ros(apiPassword)+' comment=$rlScopeTag } else={ :local apiUserId [:pick $apiUserIds 0]; :local owner [/user get $apiUserId comment]; :if ($owner != $rlScopeTag && $owner != $rlLegacyScopeTag && $owner != "Lord_Rdius-Cloud" && $owner != "Lord_Radius") do={ :error "API username belongs to another account" }; /user set $apiUserId group='+ros(apiGroup)+' password='+ros(apiPassword)+' comment=$rlScopeTag }','# Lord_Radius: enable API service on the selected port',':local apiServiceIds [/ip service find where name="api"]',':if ([:len $apiServiceIds] != 1) do={ :error "RouterOS API service is missing or ambiguous" }',':local apiServiceId [:pick $apiServiceIds 0]','/ip service set $apiServiceId disabled=no port='+apiPort+' address='+ros(apiAllowedAddresses)];
+ const coaUpdate=['/ip firewall filter remove [find where (comment=$rlScopeTag or comment="Lord_Radius" or comment="Lord_Rdius-Cloud") and in-interface=$ovpnName]','/ip firewall filter remove [find where comment=$rlLegacyScopeTag and in-interface=$ovpnName]',coaFirewall,...apiFirewalls];
+ const apiSetup=['# Lord_Radius: bind the managed API account to RouterOS built-in full group','# Lord_Radius: create or update only the application-owned API user',':local apiUserIds [/user find where name='+ros(apiUsername)+']',':if ([:len $apiUserIds] > 1) do={ :error "Lord_Radius API user is ambiguous" }',':if ([:len $apiUserIds] = 0) do={ /user add name='+ros(apiUsername)+' group='+ros(apiGroup)+' password='+ros(apiPassword)+' comment=$rlScopeTag } else={ :local apiUserId [:pick $apiUserIds 0]; :local owner [/user get $apiUserId comment]; :if ($owner != $rlScopeTag && $owner != "Lord_Radius" && $owner != $rlLegacyScopeTag && $owner != "Lord_Rdius-Cloud" && $owner != "Lord_Radius") do={ :error "API username belongs to another account" }; /user set $apiUserId group='+ros(apiGroup)+' password='+ros(apiPassword)+' comment=$rlScopeTag }','# Lord_Radius: enable API service on the selected port',':local apiServiceIds [/ip service find where name="api"]',':if ([:len $apiServiceIds] != 1) do={ :error "RouterOS API service is missing or ambiguous" }',':local apiServiceId [:pick $apiServiceIds 0]','/ip service set $apiServiceId disabled=no port='+apiPort+' address='+ros(apiAllowedAddresses)];
  const radiusGatewayAddress=String(c.serverAddress);
+ const radiusRealm=sharedOvpnRealm(Number(scope.environment_id));
  const managedRadiusAddresses=[...new Set([String(row.radius_server_address),radiusGatewayAddress])];
  const radiusAddressMatch=managedRadiusAddresses.map(address=>'address='+ros(address)).join(' or ');
- const radiusSetup=['# Lord_Radius: replace only the application managed RADIUS client','/radius remove [find where (comment=$rlLegacyScopeTag or ((comment="Lord_Rdius-Cloud" or comment=$rlScopeTag) and ('+radiusAddressMatch+') and ((authentication-port='+Number(c.authPort)+' and accounting-port='+Number(c.accountingPort)+') or (authentication-port=1812 and accounting-port=1813))))]','/radius add service='+radiusServices.join(',')+' protocol=udp address='+ros(radiusGatewayAddress)+' src-address='+ros(row.tunnel_address)+' authentication-port=1812 accounting-port=1813 secret='+ros(row.secret)+' timeout=3s disabled=no comment=$rlScopeTag','# Lord_Radius: enable RADIUS incoming CoA','/radius incoming set accept=yes port='+coaPort,...(radiusServices.includes('ppp')?['# Lord_Radius: enable PPP RADIUS authentication and accounting','/ppp aaa set use-radius=yes accounting=yes interim-update=3m']:[]),...(radiusServices.includes('hotspot')?['# Lord_Radius: enable Hotspot RADIUS without changing login methods','/ip hotspot profile set [find] use-radius=yes radius-accounting=yes radius-interim-update=3m']:[])];
+ const radiusSetup=['# Lord_Radius: replace only the application managed RADIUS client','/radius remove [find where (comment=$rlLegacyScopeTag or ((comment="Lord_Rdius-Cloud" or comment="Lord_Radius" or comment=$rlScopeTag) and ('+radiusAddressMatch+') and ((authentication-port='+Number(c.authPort)+' and accounting-port='+Number(c.accountingPort)+') or (authentication-port=1812 and accounting-port=1813))))]','/radius add service='+radiusServices.join(',')+' protocol=udp address='+ros(radiusGatewayAddress)+' src-address='+ros(row.tunnel_address)+' authentication-port=1812 accounting-port=1813'+(radiusRealm?' realm='+ros(radiusRealm):'')+' secret='+ros(row.secret)+' timeout=3s disabled=no comment=$rlScopeTag','# Lord_Radius: enable RADIUS incoming CoA','/radius incoming set accept=yes port='+coaPort,...(radiusServices.includes('ppp')?['# Lord_Radius: enable PPP RADIUS authentication and accounting','/ppp aaa set use-radius=yes accounting=yes interim-update=3m']:[]),...(radiusServices.includes('hotspot')?['# Lord_Radius: enable Hotspot RADIUS without changing login methods','/ip hotspot profile set [find] use-radius=yes radius-accounting=yes radius-interim-update=3m']:[])];
  const routeSetup=[
-  '/ip route remove [find where (comment=$rlLegacyScopeTag or comment=$rlScopeTag or comment="Lord_Rdius-Cloud") and gateway=$ovpnName and dst-address="127.0.0.1/32"]',
+  '/ip route remove [find where (comment=$rlLegacyScopeTag or comment=$rlScopeTag or comment="Lord_Radius" or comment="Lord_Rdius-Cloud") and gateway=$ovpnName and dst-address="127.0.0.1/32"]',
   '# Lord_Radius: route the CHR RADIUS endpoint and the FreeRADIUS CoA peer through OVPN',
   ...managedRadiusAddresses.flatMap((address,index)=>{
    const routeIds='rlRadiusRouteIds'+index,routeId='rlRadiusRouteId'+index,destination=ros(address+'/32');
    return [
-    ':local '+routeIds+' [/ip route find where (comment=$rlLegacyScopeTag or ((comment="Lord_Rdius-Cloud" or comment=$rlScopeTag) and gateway=$ovpnName)) and dst-address='+destination+']',
+    ':local '+routeIds+' [/ip route find where (comment=$rlLegacyScopeTag or ((comment="Lord_Rdius-Cloud" or comment="Lord_Radius" or comment=$rlScopeTag) and gateway=$ovpnName)) and dst-address='+destination+']',
     ':if ([:len $'+routeIds+'] > 1) do={ :error "Lord_Radius route is ambiguous" }',
     ':if ([:len $'+routeIds+'] = 1) do={ :local '+routeId+' [:pick $'+routeIds+' 0]; /ip route set $'+routeId+' gateway=$ovpnName disabled=no comment=$rlScopeTag } else={ /ip route add dst-address='+destination+' gateway=$ovpnName comment=$rlScopeTag }',
    ];
@@ -294,7 +295,7 @@ export async function networkNasScript(central:PoolConnection,app:mysql.Connecti
  const ownershipPreflight=[
  ':local rlExistingApi [/user find where name='+ros(apiUsername)+']',
  ':if ([:len $rlExistingApi] > 1) do={ :error "API username is ambiguous" }',
- ':if ([:len $rlExistingApi] = 1) do={ :local owner [/user get [:pick $rlExistingApi 0] comment]; :if ($owner != $rlScopeTag && $owner != $rlLegacyScopeTag && $owner != "Lord_Rdius-Cloud") do={ :error "API username belongs to another account" } }',
+ ':if ([:len $rlExistingApi] = 1) do={ :local owner [/user get [:pick $rlExistingApi 0] comment]; :if ($owner != $rlScopeTag && $owner != "Lord_Radius" && $owner != $rlLegacyScopeTag && $owner != "Lord_Rdius-Cloud") do={ :error "API username belongs to another account" } }',
  ':local rlExistingInterface [/interface ovpn-client find where name=$ovpnName]',
  ':if ([:len $rlExistingInterface] > 1) do={ :error "OpenVPN interface is ambiguous" }',
  ':if ([:len $rlExistingInterface] = 1) do={ :local rlInterfaceId [:pick $rlExistingInterface 0]; :if ([/interface ovpn-client get $rlInterfaceId user] != '+ros(row.tunnel_username)+') do={ :error "OpenVPN interface belongs to another account" } }',
@@ -628,13 +629,23 @@ async function removeActiveNasSessions(api:RouterApi,action:NasSessionAction){
  if(removalFailure&&acknowledged===0)throw removalFailure;
  return {attempted:sessions.length,acknowledged,remaining:remaining.length};
 }
-// Explicit per-device rollout: environment:NAS:CHR:RouterOS API port.
-export function routedOvpnApiTarget(){
- const parts=(process.env.NAS_OVPN_ROUTED_API??'').split(':');
- if(parts.length!==4||parts.some(part=>!/^[1-9][0-9]*$/.test(part)))return;
- const [environmentId,nasId,gatewayId,port]=parts.map(Number);
- if(![environmentId,nasId,gatewayId,port].every(Number.isSafeInteger)||port>65535)return;
- return {environmentId,nasId,gatewayId,port};
+// Each entry is environment:NAS:CHR:RouterOS API port.
+export function routedOvpnApiTargets(){
+ const setting=process.env.NAS_OVPN_ROUTED_API?.trim();
+ if(!setting)return [];
+ const entries=setting.split(',');
+ if(entries.length>20)fail('NAS_API_ROUTED_TARGETS_INVALID');
+ const targets=new Map<string,{environmentId:number;nasId:number;gatewayId:number;port:number}>();
+ for(const entry of entries){
+  const parts=entry.trim().split(':');
+  if(parts.length!==4||parts.some(part=>!/^[1-9][0-9]*$/.test(part)))fail('NAS_API_ROUTED_TARGETS_INVALID');
+  const [environmentId,nasId,gatewayId,port]=parts.map(Number);
+  if(![environmentId,nasId,gatewayId,port].every(Number.isSafeInteger)||port>65535)fail('NAS_API_ROUTED_TARGETS_INVALID');
+  const key=environmentId+':'+nasId;
+  if(targets.has(key))fail('NAS_API_ROUTED_TARGETS_INVALID');
+  targets.set(key,{environmentId,nasId,gatewayId,port});
+ }
+ return [...targets.values()];
 }
 
 const routedOvpnSessions=new Map<string,{api:RouterApi;identity:string;elapsedMs:number}>();
@@ -648,7 +659,7 @@ function closeRoutedOvpnSession(key:string){
  routedOvpnSessions.delete(key);
 }
 
-async function checkRoutedOvpnApi(central:PoolConnection,app:mysql.Connection,scope:any,nasId:number,tunnel:any,row:any,port:number,monitorUsername:string|undefined,liveRead:boolean,queueRead:boolean,includeMonitorPing:boolean,maintainRoutedSession:boolean){
+async function checkRoutedOvpnApi(central:PoolConnection,app:mysql.Connection,scope:any,nasId:number,tunnel:any,row:any,port:number,monitorUsername:string|undefined,liveRead:boolean,queueRead:boolean,includeMonitorPing:boolean,maintainRoutedSession:boolean,sessionAction?:NasSessionAction){
  const gatewayId=Number(tunnel.ovpn_gateway_id),key=routedOvpnSessionKey(scope,nasId,gatewayId);
  const host=String(tunnel.tunnel_address);
  if(!isPrivateIpv4(host))fail('NAS_API_ROUTED_PRIVATE_ADDRESS_REQUIRED');
@@ -677,6 +688,7 @@ async function checkRoutedOvpnApi(central:PoolConnection,app:mysql.Connection,sc
  const api=session.api;
  const connection={sourceAddress:api.localAddress,targetAddress:host,elapsedMs:session.elapsedMs,transport:'ovpn_routed' as const,gatewayId,login:'ok' as const};
  try{
+  if(sessionAction)return {...await removeActiveNasSessions(api,sessionAction),apiPort:port,connection};
   if(maintainRoutedSession){
    await api.command('/system/resource/print',{'.proplist':'uptime'},[],3000);
    return {apiPort:port,checkedAt:new Date().toISOString(),connection};
@@ -719,12 +731,13 @@ async function checkNetworkNasApiLocked(central:PoolConnection,app:mysql.Connect
  const gatewaySettings=typeof tunnel.settings_json==='string'?JSON.parse(tunnel.settings_json):tunnel.settings_json;
  if(Number(tunnel.ovpn_gateway_id)!==Number(c.gatewayId)||gatewaySettings.server_tunnel_address!==c.serverAddress||tunnel.tunnel_address!==row.tunnel_address||tunnel.tunnel_username!==row.tunnel_username)fail('NAS_CENTRAL_TUNNEL_MISMATCH');
  if(!isIpv4(String(c.serverAddress||''))||!isIpv4(String(tunnel.tunnel_address||'')))fail('NAS_OVPN_SERVER_ADDRESS_INVALID');
- const routedTarget=routedOvpnApiTarget();
- const routedPort=routedTarget&&routedTarget.environmentId===Number(scope.environment_id)&&routedTarget.nasId===nasId&&routedTarget.gatewayId===Number(tunnel.ovpn_gateway_id)?routedTarget.port:0;
- // Subscriber disconnect retains the established control path.
- if(routedPort&&!sessionAction){
+ const routedTarget=routedOvpnApiTargets().find(target=>target.environmentId===Number(scope.environment_id)&&target.nasId===nasId);
+ if(routedTarget&&routedTarget.gatewayId!==Number(tunnel.ovpn_gateway_id))fail('NAS_CENTRAL_TUNNEL_MISMATCH');
+ const sharedRealm=sharedOvpnRealm(Number(scope.environment_id));
+ const routedPort=sharedRealm?port:(routedTarget?.port??0);
+ if(routedPort&&(sharedRealm||!sessionAction)){
   if(routedPort!==port)fail('NAS_API_ROUTED_PORT_MISMATCH');
-  return checkRoutedOvpnApi(central,app,scope,nasId,tunnel,row,port,monitorUsername,liveRead,queueRead,includeMonitorPing,maintainRoutedSession);
+  return checkRoutedOvpnApi(central,app,scope,nasId,tunnel,row,port,monitorUsername,liveRead,queueRead,includeMonitorPing,maintainRoutedSession,sessionAction);
  }
  if(maintainRoutedSession)fail('NAS_CENTRAL_TUNNEL_MISMATCH');
  const resourceName=nasLicenseName(await nasLicensePrefix(central,Number(scope.environment_id)),nasId),relayMarkers=nasRelayTags(Number(scope.environment_id),nasId,resourceName),marker=relayMarkers[0];

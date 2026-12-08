@@ -1,7 +1,8 @@
 import type {PoolConnection} from 'mysql2/promise';
 import {db} from '../config/db';
 import {networkScope,withNetwork,validateLocalLicense} from './network-runtime.service';
-import {checkNetworkNasApi,readNetworkOvpn,routedOvpnApiTarget} from './network-ovpn.service';
+import {checkNetworkNasApi,readNetworkOvpn,routedOvpnApiTargets} from './network-ovpn.service';
+import {sharedOvpnRealms} from './nas-radius-no-nat.service';
 import {assertNasResourceScope,nasResourceTag} from './nas-resource-scope.service';
 
 const lockName='radius-lord:nas-api-monitor';
@@ -18,8 +19,22 @@ export function startNasApiMonitorWorker(){
   try{
    central=await db.pool.getConnection();
    const [locks]:any=await central.query('SELECT GET_LOCK(?,0) acquired',[lockName]);locked=Number(locks[0]?.acquired)===1;if(!locked)return;
-   const routedTarget=routedOvpnApiTarget();
-   if(routedTarget){
+   const routedTargets=routedOvpnApiTargets();
+   const sharedEnvironments=[...sharedOvpnRealms().keys()];
+   if(sharedEnvironments.length){
+    const [tunnels]=await central.query<import('mysql2/promise').RowDataPacket[]>(
+     'SELECT environment_id,tenant_nas_id,ovpn_gateway_id FROM nas_tunnels WHERE environment_id IN (?) AND tenant_nas_id IS NOT NULL AND archived_at IS NULL AND status NOT IN (?,?) ORDER BY environment_id,id',
+     [sharedEnvironments,'reserved','disabled'],
+    );
+    for(const tunnel of tunnels){
+     const environmentId=Number(tunnel.environment_id),nasId=Number(tunnel.tenant_nas_id);
+     if(!routedTargets.some(target=>target.environmentId===environmentId&&target.nasId===nasId)){
+      routedTargets.push({environmentId,nasId,gatewayId:Number(tunnel.ovpn_gateway_id),port:0});
+     }
+    }
+   }
+   for(const routedTarget of routedTargets){
+    if(stopped)break;
     try{
      const [rows]=await central.query<import('mysql2/promise').RowDataPacket[]>(
       "SELECT t.slug FROM tenant_environments e JOIN tenants t ON t.id=e.tenant_id WHERE e.id=? AND e.archived_at IS NULL AND e.status='ready' AND t.archived_at IS NULL AND t.status='active'",

@@ -34,8 +34,27 @@ const exactHost=(address:string)=>isIP(host(address))===4;
 const validMember=(row:Rule,s:Scope)=>row.list===environmentList(s)&&row.comment===memberMarker(s)&&host(row.address)===s.tunnelAddress&&!on(row.dynamic)&&Boolean(row['.id']);
 const memberships=(api:RouterApi)=>api.command('/ip/firewall/address-list/print',{'.proplist':memberFields});
 
+// Opt-in cutover for environments already provisioned with the shared policy.
+export function sharedOvpnRealms():Map<number,string>{
+ const setting=process.env.RADIUS_SHARED_OVPN_REALMS?.trim();
+ const realms=new Map<number,string>();
+ if(!setting)return realms;
+ for(const entry of setting.split(',')){
+  const match=/^([1-9][0-9]*):([a-z][a-z0-9-]{0,62})$/.exec(entry.trim());
+  if(!match||!Number.isSafeInteger(Number(match[1]))||realms.has(Number(match[1]))||[...realms.values()].includes(match[2]))fail('RADIUS_REALM_INVALID');
+  realms.set(Number(match[1]),match[2]);
+ }
+ return realms;
+}
+
+export function sharedOvpnRealm(environmentId:number):string|undefined{
+ return sharedOvpnRealms().get(environmentId);
+}
+
 function planRules(i:Input):Rule[]{
  const list=environmentList(i);
+ const realm=sharedOvpnRealm(i.environmentId);
+ const authPort=realm?1812:i.authPort,accountingPort=realm?1813:i.accountingPort;
  const comment=(label:string)=>networkResourceSlug(i.networkName)?i.networkName!.trim()+commentSuffix(list,label):shortComment(list,label);
  const udp={protocol:'udp','src-address-list':list,disabled:'no'};
  const forward=(label:string,external:number,internal:number)=>({
@@ -43,9 +62,9 @@ function planRules(i:Input):Rule[]{
   'to-addresses':i.radiusAddress,'to-ports':String(internal),comment:comment(label),
  });
  return [
-  {...udp,chain:'srcnat',action:'accept','dst-address':i.radiusAddress+'/32','dst-port':i.authPort+','+i.accountingPort,comment:comment('NoNAT')},
-  forward('Auth',1812,i.authPort),
-  forward('Acct',1813,i.accountingPort),
+  {...udp,chain:'srcnat',action:'accept','dst-address':i.radiusAddress+'/32','dst-port':authPort+','+accountingPort,comment:comment('NoNAT')},
+  forward('Auth',1812,authPort),
+  forward('Acct',1813,accountingPort),
  ];
 }
 
