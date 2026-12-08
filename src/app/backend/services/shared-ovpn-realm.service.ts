@@ -33,7 +33,13 @@ export async function readSharedOvpnRealms(central:PoolConnection){
   return realms;
  }
  const current=await read();
- const missing=[...legacyRealms()].filter(([id])=>!current.has(id));
+ const pending=[...legacyRealms()].filter(([id])=>!current.has(id));
+ if(!pending.length)return current;
+ const [environments]=await central.query<RowDataPacket[]>(
+  'SELECT id FROM tenant_environments WHERE id IN (?) AND archived_at IS NULL',[pending.map(([id])=>id)],
+ );
+ const activeIds=new Set(environments.map(row=>Number(row.id)));
+ const missing=pending.filter(([id])=>activeIds.has(id));
  if(!missing.length)return current;
  for(const [id,realm] of missing){
   await central.query(

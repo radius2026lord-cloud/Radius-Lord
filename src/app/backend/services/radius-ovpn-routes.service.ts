@@ -27,7 +27,7 @@ const installerTemplate="import base64,json,os,pathlib,subprocess,sys\npayload=j
 export async function syncRadiusOvpnRoutes(central:PoolConnection,sshServerId:number,currentEnvironmentId:number){
  if(!Number.isSafeInteger(sshServerId)||sshServerId<1)fail('RADIUS_SSH_REQUIRED');
  if(!Number.isSafeInteger(currentEnvironmentId)||currentEnvironmentId<1)fail('RADIUS_ENVIRONMENT_REQUIRED');
- const [rows]:any=await central.query(`SELECT t.environment_id,t.id tunnel_id,t.tunnel_address,g.id gateway_id,g.settings_json FROM nas_tunnels t JOIN ovpn_gateways g ON g.id=t.ovpn_gateway_id WHERE t.tenant_nas_id IS NOT NULL ORDER BY t.environment_id,g.id,t.id`);
+ const [rows]:any=await central.query(`SELECT t.environment_id,t.id tunnel_id,t.tunnel_address,g.id gateway_id,g.settings_json FROM nas_tunnels t JOIN ovpn_gateways g ON g.id=t.ovpn_gateway_id WHERE t.tenant_nas_id IS NOT NULL AND t.archived_at IS NULL AND t.status NOT IN ('disabled','reserved') ORDER BY t.environment_id,g.id,t.id`);
  const hostEnvironments=new Set<number>([currentEnvironmentId]);
  for(const environmentId of new Set<number>(rows.map((row:any)=>Number(row.environment_id)))){
   if(environmentId===currentEnvironmentId)continue;

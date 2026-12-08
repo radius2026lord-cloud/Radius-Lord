@@ -9,6 +9,7 @@ import {readHostingPreflight} from '../services/hosting-preflight.service';
 import {decryptProvisioningSecret} from '../services/provisioning-secrets.service';
 import {readPrivateSetting,removeEnvironmentRadius,radiusDatabaseHost} from '../services/radius-provision.service';
 import {removeNetworkTunnels} from '../services/network-ovpn.service';
+import {syncRadiusOvpnRoutes} from '../services/radius-ovpn-routes.service';
 import {writeAuditLog} from '../services/audit.service';
 class CleanupError extends Error{}
 export async function deleteEnvironment(req:AuthenticatedRequest,res:Response){
@@ -42,6 +43,16 @@ export async function deleteEnvironment(req:AuthenticatedRequest,res:Response){
  await writeAuditLog(req,{actionCode:'UPDATE',entityTypeCode:'TENANT_ENVIRONMENT',entityId:scope.id,tenantId:scope.tenant_id,description:'بدء تنظيف موارد البيئة بإقرار اسم الشبكة',metadata:{event:'environment_cleanup_started',paymentOrderId:id}},central);await central.commit();
  const checkpoint=async()=>{await central.query("UPDATE platform_settings SET setting_value=? WHERE setting_group='environment_cleanup' AND setting_key=?",[JSON.stringify(journal),key]);};
  if(!journal.tunnelsRemoved){await removeNetworkTunnels(central,Number(scope.id));journal.tunnelsRemoved=true;await checkpoint();}
+ if(!journal.routesRemoved&&tunnels.some((t:any)=>t.tenant_nas_id!=null)){
+  const runtime=await readPrivateSetting('environment_runtime',key);
+  const sshServerId=Number(runtime?.radiusSshServerId);
+  if(!Number.isSafeInteger(sshServerId)||sshServerId<1||sshServerId!==Number(journal.selection?.radiusSshServerId)||Number(runtime.tenantId)!==Number(scope.tenant_id)){
+   throw new CleanupError('مرجع SSH الخاص بتنظيف مسارات OVPN غير متاح.');
+  }
+  await syncRadiusOvpnRoutes(central,sshServerId,Number(scope.id));
+  journal.routesRemoved=true;await checkpoint();
+ }
+
  if(!journal.radiusRemoved){const runtime=await readPrivateSetting('environment_runtime',key);if(runtime){if(!journal.selection?.radiusSshServerId||runtime.tenantId!==Number(scope.tenant_id))throw new CleanupError('مرجع SSH الخاص بإعداد RADIUS غير متاح.');await removeEnvironmentRadius(journal.selection.radiusSshServerId,scope.id,scope.db_name);}journal.radiusRemoved=true;await checkpoint();}
  if(admin){
  if(!journal.databaseRemoved){if(journal.created)await admin.query({sql:`DROP DATABASE IF EXISTS \`${scope.db_name}\``,timeout:20000});journal.databaseRemoved=true;await checkpoint();}
@@ -52,7 +63,9 @@ export async function deleteEnvironment(req:AuthenticatedRequest,res:Response){
  await central.beginTransaction();await central.query('DELETE FROM nas_tunnels WHERE environment_id=?',[scope.id]);if(scope.tenant_database_id)await central.query("UPDATE tenant_databases SET status='inactive',app_pool_limit=0,radius_pool_limit=0,app_password_encrypted=NULL,radius_password_encrypted=NULL,db_password='[deleted]' WHERE id=? AND tenant_id=?",[scope.tenant_database_id,scope.tenant_id]);
  await central.query("UPDATE subscription_licenses SET status='revoked',revoked_at=COALESCE(revoked_at,NOW()) WHERE tenant_id=? AND subscription_id=?",[scope.tenant_id,journal.subscriptionId]);
  await central.query("UPDATE subscription_addons SET status='cancelled' WHERE tenant_id=? AND subscription_id=?",[scope.tenant_id,journal.subscriptionId]);
- await central.query("DELETE FROM platform_settings WHERE setting_group IN ('environment_runtime','environment_activation') AND setting_key=?",[key]);
+ await central.query("DELETE FROM platform_settings WHERE setting_group IN ('environment_runtime','environment_activation','radius_realm_cutover') AND setting_key=?",[key]);
+ await central.query("DELETE FROM platform_settings WHERE setting_group='radius_realm' AND JSON_UNQUOTE(JSON_EXTRACT(setting_value,'$.environmentId'))=? AND JSON_UNQUOTE(JSON_EXTRACT(setting_value,'$.tenantId'))=?",[String(scope.id),String(scope.tenant_id)]);
+
  await central.query("UPDATE tenant_environment_status SET database_status='unavailable',radius_status='unavailable',reported_at=NOW() WHERE environment_id=?",[scope.id]);
  journal.status='complete';journal.finishedAt=new Date().toISOString();await checkpoint();await writeAuditLog(req,{actionCode:'UPDATE',entityTypeCode:'TENANT_ENVIRONMENT',entityId:scope.id,tenantId:scope.tenant_id,description:'حذف موارد البيئة وأرشفة سجلها مع الحفاظ على تاريخ الدفع',metadata:{event:'environment_cleanup_complete',paymentOrderId:id}},central);await central.commit();return res.json({message:'حُذفت موارد البيئة وأُوقف الدخول إليها. حُفظ سجل الاشتراك والدفع للمراجعة.'});
  }catch(e){await central.rollback();if(journal&&scope?.id){journal.status='failed';await central.query("UPDATE platform_settings SET setting_value=? WHERE setting_group='environment_cleanup' AND setting_key=?",[JSON.stringify(journal),'environment_'+scope.id]).catch(()=>{});}

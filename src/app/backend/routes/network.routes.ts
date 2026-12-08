@@ -42,7 +42,7 @@ import {db} from '../config/db';
 import {networkScope,withNetwork,validateLocalLicense} from '../services/network-runtime.service';
 import {provisioningKey,decryptProvisioningSecret} from '../services/provisioning-secrets.service';
 import {ensureSharedOvpnRealm} from '../services/shared-ovpn-realm.service';
-import {readNetworkOvpn,createNetworkNas,provisionNetworkNas,networkNasScript,checkNetworkNasApi,nasRadiusClients,markNasRadiusConfigured,setNetworkNasEnabled,refreshNasLinks,updateNetworkNasDetails,updateDirectNasSettings} from '../services/network-ovpn.service';
+import {activateNasRadiusForwarding,readNetworkOvpn,createNetworkNas,provisionNetworkNas,networkNasScript,checkNetworkNasApi,nasRadiusClients,markNasRadiusConfigured,setNetworkNasEnabled,refreshNasLinks,updateNetworkNasDetails,updateDirectNasSettings} from '../services/network-ovpn.service';
 import {syncRadiusOvpnRoutes} from '../services/radius-ovpn-routes.service';
 import {readPrivateSetting,savePrivateSetting,applyRadiusDatabase,radiusDatabaseHost} from '../services/radius-provision.service';
 import {readUiPreferences,writeUiPreferences,readNetworkFollowUpSettings,writeNetworkFollowUpSettings} from '../controllers/ui-preferences.controller';
@@ -220,7 +220,7 @@ router.get('/:slug/settings',async(req,res)=>{try{return res.json(await readNetw
 router.post('/:slug/settings',async(req,res)=>{try{return res.json(await saveNetworkSettings(await principal(req),req.body));}catch(e){return res.status((e as Error).message==='NETWORK_AUTH'?401:(e as Error).message==='SETTINGS_INPUT'?422:409).json(settingsError(e));}});
 router.get('/:slug/managers',async(req,res)=>{try{return res.json(await readManagers(await management(req)));}catch(e){if(['ER_NO_SUCH_TABLE','ER_BAD_FIELD_ERROR'].includes((e as any).code))return res.status(503).json({message:'تحتاج قاعدة هذه الشبكة إلى تطبيق ترقيتي أدوار المستخدمين والأرشيف.'});return res.status(401).json({message:'انتهت الجلسة أو لا تملك صلاحية إدارة المستخدمين.'});}});
 router.post('/:slug/managers',async(req,res)=>{try{return res.json(await mutateManagers(await management(req),req.body));}catch(e){const message=(e as Error).message;return res.status(message==='NETWORK_AUTH'?401:409).json({message:message==='NETWORK_AUTH'?'انتهت الجلسة.':(e as any).code==='ER_DUP_ENTRY'?'الاسم مستخدم بالفعل.':(e as any).code||/^[A-Z_]+$/.test(message)?'تعذر حفظ العملية.':message});}});
-const nasError=(e:unknown)=>({message:(e as Error)?.message==='OVPN_POOL_FULL'?'لا يوجد عنوان OVPN متاح حاليًا في نطاق البوابة. يمكن استكمال تجهيز الجهاز عند توفر عنوان.':(e as Error)?.message==='NAS_RADIUS_ENV_MEMBER_CONFLICT'?'يوجد تعارض في قائمة عناوين أنفاق RADIUS على بوابة CHR. تحقق من أن عنوان النفق مسجل مرة واحدة في بيئته.':String((e as Error)?.message||'').startsWith('NAS_RADIUS_ENV_')?'تعذر تجهيز قواعد RADIUS المشتركة على بوابة CHR. راجع قواعد البيئة وقائمة عناوين أنفاقها.':(e as Error)?.message==='NAS_RADIUS_NAT_SCOPE_INVALID'?'تحقق من عنوان طرف OVPN على CHR وعنوان FreeRADIUS الداخلي ومنافذ البيئة.':(e as Error)?.message==='NAS_RADIUS_ADDRESS_REQUIRED'?'عنوان RADIUS المحلي لا يصلح لأجهزة NAS. اضبط عنوانًا يمكن الوصول إليه أو القفزة الداخلية المباشرة إلى CHR.':(e as Error)?.message==='OVPN_RESOURCE_NAME_CONFLICT'?'اسم النفق المرتبط بالرخصة مستخدم؛ لم تُعدّل موارد موجودة. راجع ملكية النفق والشهادة.':(e as Error)?.message==='NAS_LICENSE_IDENTITY_INVALID'?'رقم رخصة الشبكة غير صالح لتسمية موارد CHR.':(e as Error)?.message==='NAS_DIRECT_ENDPOINT_IN_USE'?'عنوان إدارة API والمنفذ محجوزان لجهاز في شبكة أخرى. اختر مسارًا أو عنوانًا مختلفًا.':String((e as Error)?.message||'').startsWith('NAS_DIRECT_')?'راجع عناوين IPv4 ومصدر API وبيانات دخوله. يلزم وصول مباشر من الباك إند إلى الجهاز.':(e as Error)?.message==='NAS_PLAN_LIMIT_REACHED'?'وصلت إلى عدد أجهزة NAS المسموح به في الخطة.':(e as Error)?.message==='NAS_INPUT_INVALID'?'تحقق من البيانات الأساسية وخدمات RADIUS.':(e as Error)?.message==='NAS_OVPN_SERVER_ADDRESS_INVALID'?'عنوان طرف خادم OVPN المحفوظ غير صالح؛ راجع إعداد النفق.':(e as Error)?.message==='NAS_API_ROUTE_UNAVAILABLE'?'لا يملك خادم التطبيق مسارًا صالحًا إلى عنوان نفق NAS. تحقق من مسار IP بين خادم التطبيق والبوابة ثم أعد عرض السكربت.':(e as Error)?.message==='RADIUS_OVPN_ROUTE_CONFLICT'?'نطاق نفق OVPN يتداخل مع مسار آخر أو مع بوابة مختلفة على خادم RADIUS. خصص نطاقًا فريدًا لكل بوابة.':(e as Error)?.message==='RADIUS_OVPN_ROUTE_SYNC_FAILED'?'تعذر تثبيت مسارات OVPN الدائمة على Ubuntu عبر SSH. تحقق من القفزة المباشرة واتصال SSH ثم أعد المحاولة.':(e as Error)?.message==='NAS_STATUS_INPUT'?'حالة NAS المحددة غير صالحة.':(e as Error)?.message==='NAS_DETAILS_INPUT'?'تحقق من اسم NAS وأطوال الحقول ثم أعد الحفظ.':(e as Error)?.message==='NAS_NOT_FOUND'?'جهاز NAS غير موجود أو مؤرشف.':(e as Error)?.message==='NETWORK_AUTH'?'انتهت الجلسة أو لا تملك صلاحية إدارة الخوادم.':'تعذر تجهيز اتصال NAS. يمكنك إعادة المحاولة لاستكماله؛ راجع البوابة والشهادات وSSH.',code:/^[A-Z0-9_]+$/.test((e as Error)?.message??'')?(e as Error).message:'NAS_OPERATION_FAILED'});
+const nasError=(e:unknown)=>({message:(e as Error)?.message==='NAS_RADIUS_CUTOVER_PENDING'?'استخدم تفعيل ربط الشبكة أولًا حتى لا تتغير إعدادات RADIUS لبقية الأجهزة أثناء إيقاف جهاز واحد.':(e as Error)?.message==='OVPN_POOL_FULL'?'لا يوجد عنوان OVPN متاح حاليًا في نطاق البوابة. يمكن استكمال تجهيز الجهاز عند توفر عنوان.':(e as Error)?.message==='NAS_RADIUS_ENV_MEMBER_CONFLICT'?'يوجد تعارض في قائمة عناوين أنفاق RADIUS على بوابة CHR. تحقق من أن عنوان النفق مسجل مرة واحدة في بيئته.':String((e as Error)?.message||'').startsWith('NAS_RADIUS_ENV_')?'تعذر تجهيز قواعد RADIUS المشتركة على بوابة CHR. راجع قواعد البيئة وقائمة عناوين أنفاقها.':(e as Error)?.message==='NAS_RADIUS_NAT_SCOPE_INVALID'?'تحقق من عنوان طرف OVPN على CHR وعنوان FreeRADIUS الداخلي ومنافذ البيئة.':(e as Error)?.message==='NAS_RADIUS_ADDRESS_REQUIRED'?'عنوان RADIUS المحلي لا يصلح لأجهزة NAS. اضبط عنوانًا يمكن الوصول إليه أو القفزة الداخلية المباشرة إلى CHR.':(e as Error)?.message==='OVPN_RESOURCE_NAME_CONFLICT'?'اسم النفق المرتبط بالرخصة مستخدم؛ لم تُعدّل موارد موجودة. راجع ملكية النفق والشهادة.':(e as Error)?.message==='NAS_LICENSE_IDENTITY_INVALID'?'رقم رخصة الشبكة غير صالح لتسمية موارد CHR.':(e as Error)?.message==='NAS_DIRECT_ENDPOINT_IN_USE'?'عنوان إدارة API والمنفذ محجوزان لجهاز في شبكة أخرى. اختر مسارًا أو عنوانًا مختلفًا.':String((e as Error)?.message||'').startsWith('NAS_DIRECT_')?'راجع عناوين IPv4 ومصدر API وبيانات دخوله. يلزم وصول مباشر من الباك إند إلى الجهاز.':(e as Error)?.message==='NAS_PLAN_LIMIT_REACHED'?'وصلت إلى عدد أجهزة NAS المسموح به في الخطة.':(e as Error)?.message==='NAS_INPUT_INVALID'?'تحقق من البيانات الأساسية وخدمات RADIUS.':(e as Error)?.message==='NAS_OVPN_SERVER_ADDRESS_INVALID'?'عنوان طرف خادم OVPN المحفوظ غير صالح؛ راجع إعداد النفق.':(e as Error)?.message==='NAS_API_ROUTE_UNAVAILABLE'?'لا يملك خادم التطبيق مسارًا صالحًا إلى عنوان نفق NAS. تحقق من مسار IP بين خادم التطبيق والبوابة ثم أعد عرض السكربت.':(e as Error)?.message==='RADIUS_OVPN_ROUTE_CONFLICT'?'نطاق نفق OVPN يتداخل مع مسار آخر أو مع بوابة مختلفة على خادم RADIUS. خصص نطاقًا فريدًا لكل بوابة.':(e as Error)?.message==='RADIUS_OVPN_ROUTE_SYNC_FAILED'?'تعذر تثبيت مسارات OVPN الدائمة على Ubuntu عبر SSH. تحقق من القفزة المباشرة واتصال SSH ثم أعد المحاولة.':(e as Error)?.message==='NAS_STATUS_INPUT'?'حالة NAS المحددة غير صالحة.':(e as Error)?.message==='NAS_DETAILS_INPUT'?'تحقق من اسم NAS وأطوال الحقول ثم أعد الحفظ.':(e as Error)?.message==='NAS_NOT_FOUND'?'جهاز NAS غير موجود أو مؤرشف.':(e as Error)?.message==='NETWORK_AUTH'?'انتهت الجلسة أو لا تملك صلاحية إدارة الخوادم.':'تعذر تجهيز اتصال NAS. يمكنك إعادة المحاولة لاستكماله؛ راجع البوابة والشهادات وSSH.',code:/^[A-Z0-9_]+$/.test((e as Error)?.message??'')?(e as Error).message:'NAS_OPERATION_FAILED'});
 async function syncNasRadius(central:any,app:any,scope:any,snapshot:any,scriptRealm?:string){
  const state=await readPrivateSetting('environment_runtime','environment_'+scope.environment_id);if(!state||state.tenantId!==Number(scope.tenant_id)||state.subscriptionId!==Number(scope.subscription_id)||state.radiusServerId!==snapshot.radiusServerId)throw new Error('NAS_RADIUS_SCOPE');
  const [configs]:any=await central.query("SELECT setting_value FROM platform_settings WHERE id=? AND setting_group='free_radius'",[snapshot.radiusServerId]);if(!configs[0])throw new Error('RADIUS_NOT_FOUND');const radius=JSON.parse(configs[0].setting_value);
@@ -271,7 +271,81 @@ router.post('/:slug/nas/:id/telemetry',async(req,res)=>{
   if(!accepted)return res.status(429).json({message:'وصلت قراءة حديثة بالفعل.'});return res.status(204).end();
  }catch(e){const code=(e as Error).message;return res.status(code==='NAS_TELEMETRY_AUTH'||code==='NAS_TELEMETRY_UNAVAILABLE'?401:code==='NETWORK_NOT_AVAILABLE'?404:code==='NAS_TELEMETRY_INPUT'?422:code==='NAS_NOT_FOUND'?404:503).json({message:code==='NAS_TELEMETRY_INPUT'?'بيانات موارد الجهاز غير صالحة.':'تعذر حفظ قراءة NAS.'});}
 });
-router.get('/:slug/nas/:id/script',async(req,res)=>{let central:any,locked=false;try{const scope=await principal(req),id=Number(req.params.id);if(!Number.isSafeInteger(id)||id<1)throw new Error('NAS_INPUT_INVALID');central=await db.pool.getConnection();const [lock]:any=await central.query("SELECT GET_LOCK('radius-lord:database-provisioner',0) acquired");if(!lock[0]?.acquired)throw new Error('NAS_PROVISIONING_BUSY');locked=true;const script=await withNetwork(scope,async app=>{let snapshot=await readNetworkOvpn(app);if(!snapshot)throw new Error('NAS_NEW_ENVIRONMENT_REQUIRED');const [devices]:any=await app.query('SELECT id FROM lord_nas WHERE id=? AND archived_at IS NULL',[id]);if(!devices[0])throw new Error('NAS_NOT_FOUND');snapshot=await repairNasRadiusAddress(central,app,scope,snapshot);const realm=snapshot.connectionMode==='direct'?undefined:await ensureSharedOvpnRealm(central,Number(scope.environment_id),Number(scope.tenant_id),String(scope.name??''));await syncNasRadius(central,app,scope,snapshot,realm);return networkNasScript(central,app,id,scope,realm);});res.setHeader('Cache-Control','no-store, private');res.setHeader('Pragma','no-cache');res.setHeader('Content-Type','text/plain; charset=utf-8');res.setHeader('Content-Disposition',`attachment; filename="radius-lord-nas-${id}.rsc"`);return res.send(script);}catch(e){return res.status(409).json(nasError(e));}finally{if(locked&&central)await central.query("SELECT RELEASE_LOCK('radius-lord:database-provisioner')");central?.release();}});
+router.get('/:slug/nas/:id/script',async(req,res)=>{
+ let central:any,locked=false;
+ try{
+  const scope=await principal(req),id=Number(req.params.id);
+  if(!Number.isSafeInteger(id)||id<1)throw new Error('NAS_INPUT_INVALID');
+  central=await db.pool.getConnection();
+  const [lock]:any=await central.query("SELECT GET_LOCK('radius-lord:database-provisioner',0) acquired");
+  if(!lock[0]?.acquired)throw new Error('NAS_PROVISIONING_BUSY');
+  locked=true;
+  const script=await withNetwork(scope,async app=>{
+   let snapshot=await readNetworkOvpn(app);
+   if(!snapshot)throw new Error('NAS_NEW_ENVIRONMENT_REQUIRED');
+   const [devices]:any=await app.query('SELECT id FROM lord_nas WHERE id=? AND archived_at IS NULL',[id]);
+   if(!devices[0])throw new Error('NAS_NOT_FOUND');
+   snapshot=await repairNasRadiusAddress(central,app,scope,snapshot);
+   if(snapshot.connectionMode==='direct'){
+    await syncNasRadius(central,app,scope,snapshot);
+    return networkNasScript(central,app,id,scope);
+   }
+   const realm=await ensureSharedOvpnRealm(central,Number(scope.environment_id),Number(scope.tenant_id),String(scope.name??''));
+   const state=await readPrivateSetting('environment_runtime','environment_'+scope.environment_id);
+   if(!state||state.tenantId!==Number(scope.tenant_id)||state.subscriptionId!==Number(scope.subscription_id)||state.radiusServerId!==snapshot.radiusServerId||!Number.isSafeInteger(Number(state.radiusSshServerId))||Number(state.radiusSshServerId)<1)throw new Error('NAS_RADIUS_SCOPE');
+   await provisionNetworkNas(central,app,scope,id,snapshot);
+   // API verification needs a return route before the RADIUS cutover.
+   await syncRadiusOvpnRoutes(central,Number(state.radiusSshServerId),Number(scope.environment_id));
+   return networkNasScript(central,app,id,scope,realm);
+  });
+  res.setHeader('Cache-Control','no-store, private');res.setHeader('Pragma','no-cache');
+  res.setHeader('Content-Type','text/plain; charset=utf-8');
+  res.setHeader('Content-Disposition',`attachment; filename="radius-lord-nas-${id}.rsc"`);
+  return res.send(script);
+ }catch(e){return res.status(409).json(nasError(e));}
+ finally{if(locked)await central.query("SELECT RELEASE_LOCK('radius-lord:database-provisioner')");central?.release();}
+});
+
+router.post('/:slug/nas/radius/activate',async(req,res)=>{
+ let central:any,locked=false;
+ try{
+  const scope=await principal(req);
+  central=await db.pool.getConnection();
+  const [lock]:any=await central.query("SELECT GET_LOCK('radius-lord:database-provisioner',0) acquired");
+  if(!lock[0]?.acquired)throw new Error('NAS_PROVISIONING_BUSY');
+  locked=true;
+  const key='environment_'+scope.environment_id;
+  return await withNetwork(scope,async app=>{
+   await validateLocalLicense(app,scope);
+   const snapshot=await readNetworkOvpn(app);
+   if(!snapshot||snapshot.connectionMode==='direct')throw new Error('NAS_LINK_MODE_INVALID');
+   const realm=await ensureSharedOvpnRealm(central,Number(scope.environment_id),Number(scope.tenant_id),String(scope.name??''));
+   const [devices]:any=await app.query('SELECT id,name FROM lord_nas WHERE archived_at IS NULL AND is_enabled=1 ORDER BY id');
+   if(!devices.length)return res.status(409).json({message:'أضف جهاز NAS مفعّلًا قبل تفعيل الربط.'});
+   for(const device of devices){
+    let ready=false;
+    try{
+     const check=await checkNetworkNasApi(central,app,Number(device.id),scope,undefined,undefined,true);
+     const metrics='metrics' in check?check.metrics as {radiusClients?:{realmCheck?:{status?:string}}}|undefined:undefined;
+     ready=metrics?.radiusClients?.realmCheck?.status==='match';
+    }catch{/* Report the device whose script is still pending. */}
+    if(!ready)return res.status(409).json({message:`تعذر التحقق من إعداد Realm على جهاز ${device.name}. طبّق سكربته وتحقق من اتصال OVPN وAPI ثم أعد التفعيل.`});
+   }
+   await savePrivateSetting('radius_realm_cutover',key,{status:'activating',realm,updatedAt:new Date().toISOString()});
+   try{
+    await syncNasRadius(central,app,scope,snapshot,realm);
+    for(const device of devices)await activateNasRadiusForwarding(central,app,scope,Number(device.id));
+   }catch(error){
+    await savePrivateSetting('radius_realm_cutover',key,{status:'retry_required',realm,updatedAt:new Date().toISOString()});
+    const details=nasError(error);
+    return res.status(409).json({...details,message:'توقف التفعيل. صحح سبب الخطأ ثم اضغط تفعيل الربط مرة أخرى للاستكمال. '+details.message});
+   }
+   await savePrivateSetting('radius_realm_cutover',key,{status:'active',realm,updatedAt:new Date().toISOString()});
+   return res.json({success:true,message:`فُعّل ربط Realm (${realm}) على ${devices.length} جهاز NAS.`});
+  });
+ }catch(error){return res.status(409).json(nasError(error));}
+ finally{if(locked)await central.query("SELECT RELEASE_LOCK('radius-lord:database-provisioner')");central?.release();}
+});
 router.get('/:slug/nas/:id/live',async(req,res)=>{try{const scope=await principal(req),id=Number(req.params.id);if(!Number.isSafeInteger(id)||id<1)return res.status(400).json({message:'معرّف NAS غير صالح.'});return res.json(await readNasLiveApi(scope,id));}catch{return res.status(401).json({message:'انتهت الجلسة أو لا تملك صلاحية متابعة الجهاز.'});}});
 router.post('/:slug/nas/:id/api-check',async(req,res)=>{let central:any;try{const scope=await principal(req),id=Number(req.params.id);if(!Number.isSafeInteger(id)||id<1)throw new Error('NAS_INPUT_INVALID');central=await db.pool.getConnection();const result=await withNetwork(scope,app=>checkNetworkNasApi(central,app,id,scope));if(!result.connection)throw new Error('NAS_API_INVALID_RESPONSE');const connection=result.connection;return res.json({success:true,...result,message:connection.transport==='ovpn_routed'?`نجح API عبر عنوان النفق · NAS ${connection.targetAddress}:${result.apiPort}`:connection.transport==='direct'?`نجح API عبر المسار المباشر · المصدر ${connection.sourceAddress} · NAS ${connection.targetAddress}:${result.apiPort} · ${connection.elapsedMs} ms`:`نجح API عبر بوابة OVPN · المصدر ${connection.sourceAddress} · البوابة ${connection.targetAddress}:${connection.relayPort} · ${connection.elapsedMs} ms`});}catch(e){const code=(e as Error).message,diagnostics=(e as Error&{diagnostics?:unknown}).diagnostics;const known:Record<string,string>={NAS_API_ROUTED_TCP_FAILED:'تعذر فتح جلسة API عبر عنوان النفق؛ تحقق من التوجيه ومنفذ API على الجهاز.',NAS_API_ROUTED_PRIVATE_ADDRESS_REQUIRED:'يتطلب هذا المسار عنوان نفق خاصًا لجهاز NAS.',NAS_API_ROUTED_PORT_MISMATCH:'منفذ التفعيل لا يطابق منفذ API المحفوظ للجهاز.',NAS_API_BUSY:'تجري قراءة API لهذا الجهاز؛ أعد المحاولة بعد لحظات.',OVPN_GATEWAY_BUSY:'بوابة CHR مشغولة بعملية أخرى؛ أعد المحاولة بعد لحظات.',NAS_API_SNAT_SCOPE_INVALID:'تعذر اعتماد هوية مسار تحويل API؛ حدّث إعداد الشبكة.',NAS_API_SNAT_AMBIGUOUS:'توجد قواعد تحويل مصدر مكررة لهذه البيئة وNAS؛ يلزم إزالة التعارض.',NAS_API_SNAT_CONFLICT:'قاعدة تحويل مصدر API تحمل إعدادات متعارضة؛ لم تُستبدل تلقائيًا.',NAS_API_SNAT_VERIFY_FAILED:'لم ينجح التحقق من قاعدة تحويل المصدر أو أولويتها على CHR.',NAS_API_NOT_CONFIGURED:'إعداد API أو بيانات الدخول غير موجودة لهذا الجهاز.',NAS_API_DISABLED:'خدمة API أو جهاز NAS متوقف.',NAS_API_PORT_INVALID:'منفذ API المحفوظ غير صالح.',NAS_API_EMPTY_RESPONSE:'اتصل API لكن لم يُرجع بيانات موارد.',NAS_API_INVALID_RESPONSE:'استجابة API لا تحتوي قيماً صالحة لموارد الجهاز.',NAS_API_ROUTE_UNAVAILABLE:'تعذر الوصول إلى عنوان إدارة الجهاز أو البوابة من الباك إند.',NAS_API_TCP_TIMEOUT:'انتهت مهلة اتصال API؛ تحقق من المسار وعنوان الإدارة والجدار الناري.',NAS_API_TCP_REFUSED:'رُفض الاتصال بمنفذ API؛ تحقق من المنفذ المحفوظ وتفعيل الخدمة.',NAS_API_TCP_FAILED:'فشل اتصال TCP إلى خدمة API على المسار المحدد.',NAS_API_LOGIN_FAILED:'وصل الفحص إلى NAS، لكن MikroTik رفض بيانات API أو صلاحياتها.',NAS_OVPN_TUNNEL_NOT_CONNECTED:'بوابة OVPN لا ترى نفق هذا الجهاز متصلاً حاليًا.',NAS_API_RELAY_PORT_UNAVAILABLE:'تعذر اختيار منفذ مؤقت لفحص API على بوابة OVPN.'};const message=known[code]??(code==='NETWORK_AUTH'?'انتهت الجلسة أو لا تملك صلاحية إدارة الخوادم.':code==='NAS_NOT_FOUND'?'جهاز NAS غير موجود.':code==='فشل تسجيل الدخول إلى API. تحقق من بيانات الدخول والصلاحيات.'?'وصل الاتصال لكن رفض MikroTik بيانات الدخول أو صلاحيات المستخدم.':'فشل فحص API؛ تحقق من عنوان الجهاز ومساره وبيانات الدخول ثم أعد المحاولة.');return res.status(code==='NETWORK_AUTH'?401:code==='NAS_NOT_FOUND'?404:['NAS_API_BUSY','OVPN_GATEWAY_BUSY'].includes(code)?409:502).json({success:false,apiCode:/^[A-Z0-9_]+$/.test(code)?code:'API_CONNECTION_FAILED',message,diagnostics});}finally{central?.release();}});
 async function provisionNasRequest(req:Request,res:any,refresh=false){
@@ -282,9 +356,11 @@ async function provisionNasRequest(req:Request,res:any,refresh=false){
  const snapshot=await readNetworkOvpn(app);if(!snapshot)throw new Error('NAS_NEW_ENVIRONMENT_REQUIRED');const license=await validateLocalLicense(app,scope);if(snapshot.maxNas!==Number(license.base_max_nas)||snapshot.additionalNas!==Number(license.additional_nas_capacity))throw new Error('NAS_LICENSE_SNAPSHOT_CHANGED');
  if(refresh){await refreshNasLinks(central,app,scope,snapshot);return;}
  const id=req.params.id?Number(req.params.id):await createNetworkNas(app,scope,scope.managerId,snapshot,{name:String(req.body?.name??''),requestId:String(req.body?.requestId??''),vendor:String(req.body?.vendor??'mikrotik'),model:String(req.body?.model??''),radiusServices:Array.isArray(req.body?.radiusServices)?req.body.radiusServices:undefined,location:String(req.body?.location??''),description:String(req.body?.description??''),enabled:req.body?.enabled,apiPort:Number(req.body?.apiPort??8728),managementAddress:req.body?.managementAddress,radiusAddress:req.body?.radiusAddress,apiSourceAddress:req.body?.apiSourceAddress,apiUsername:req.body?.apiUsername,apiPassword:req.body?.apiPassword});if(!Number.isSafeInteger(id)||id<1)throw new Error('NAS_INPUT_INVALID');provisionedNasId=id;
- await provisionNetworkNas(central,app,scope,id,snapshot);
- await syncNasRadius(central,app,scope,snapshot);
- });return res.json({success:true,...(provisionedNasId?{nasId:provisionedNasId}:{}),message:refresh?'تم تحديث حالة مسار ربط NAS.':'تم إنشاء NAS وربطه بخدمة RADIUS.'});
+ if(snapshot.connectionMode==='direct'){
+  await provisionNetworkNas(central,app,scope,id,snapshot);
+  await syncNasRadius(central,app,scope,snapshot);
+ }
+ });return res.json({success:true,...(provisionedNasId?{nasId:provisionedNasId}:{}),message:refresh?'تم تحديث حالة مسار ربط NAS.':'تم تجهيز جهاز NAS. راجع سكربت الربط لإكمال التفعيل.'});
  }catch(e){return res.status(409).json({...nasError(e),...(provisionedNasId?{nasId:provisionedNasId}:{})});}finally{if(locked)await central.query("SELECT RELEASE_LOCK('radius-lord:database-provisioner')");central.release();}
 }
 router.post('/:slug/nas',async(req,res)=>provisionNasRequest(req,res));
@@ -314,10 +390,16 @@ router.post('/:slug/nas/:id/status',async(req,res)=>{
    const license=await validateLocalLicense(app,scope);if(snapshot.maxNas!==Number(license.base_max_nas)||snapshot.additionalNas!==Number(license.additional_nas_capacity))throw new Error('NAS_LICENSE_SNAPSHOT_CHANGED');
    const [rows]:any=await app.query('SELECT is_enabled FROM lord_nas WHERE id=? AND archived_at IS NULL',[id]);if(!rows[0])throw new Error('NAS_NOT_FOUND');
    const previous=Boolean(rows[0].is_enabled);if(previous===enabled)return;
+   const direct=snapshot.connectionMode==='direct';
+   if(!direct&&!enabled&&(Number(snapshot.authPort)!==1812||Number(snapshot.accountingPort)!==1813)){
+    throw new Error('NAS_RADIUS_CUTOVER_PENDING');
+   }
    await setNetworkNasEnabled(app,id,enabled);
-   try{await syncNasRadius(central,app,scope,snapshot);}catch(error){await setNetworkNasEnabled(app,id,previous);throw error;}
+   if(direct||!enabled){
+    try{await syncNasRadius(central,app,scope,snapshot);}catch(error){await setNetworkNasEnabled(app,id,previous);throw error;}
+   }
   });
-  return res.json({success:true,enabled,message:enabled?'تم تفعيل NAS وتحديث عملاء RADIUS.':'تم إيقاف NAS وإزالته من عملاء RADIUS.'});
+  return res.json({success:true,enabled,message:enabled?'تم تمكين NAS. لأجهزة OVPN الجديدة، طبّق السكربت ثم فعّل ربط الشبكة.':'تم إيقاف NAS وإزالته من عملاء RADIUS.'});
  }catch(e){return res.status((e as Error).message==='NETWORK_AUTH'?401:409).json(nasError(e));}
  finally{if(locked)await central.query("SELECT RELEASE_LOCK('radius-lord:database-provisioner')");central.release();}
 });
