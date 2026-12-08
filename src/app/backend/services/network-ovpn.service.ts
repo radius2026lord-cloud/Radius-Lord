@@ -316,7 +316,7 @@ async function readRadiusClientDiagnostics(api:RouterApi){
   if(row)incoming={accept:['yes','true'].includes(String(row.accept||'').toLowerCase()),port:Number(row.port)||1700,vrf:row.vrf||null};
  }catch{/* Older RouterOS releases or limited API policies may not expose this menu. */}
  let clients:any[]=[];
- try{clients=await api.command('/radius/print',{'.proplist':'.id,address,service,authentication-port,accounting-port,disabled,comment'});}catch{return {status:'unavailable' as const,checkedAt,reason:'تعذر قراءة قائمة خوادم RADIUS عبر API.',incoming,clients:[]};}
+ try{clients=await api.command('/radius/print',{'.proplist':'.id,address,service,authentication-port,accounting-port,disabled,comment,realm'});}catch{return {status:'unavailable' as const,checkedAt,reason:'تعذر قراءة قائمة خوادم RADIUS عبر API.',incoming,clients:[]};}
  const readCount=(row:any,key:string):number|null=>{const value=Number(row?.[key]);return Number.isFinite(value)&&value>=0?value:null;};
  const results=[];
  for(const client of clients.slice(0,8)){
@@ -332,7 +332,7 @@ async function readRadiusClientDiagnostics(api:RouterApi){
    const message=String(error instanceof Error?error.message:error).toLowerCase();
    reason=/permission|not enough|not permitted|الصلاحيات/.test(message)?'صلاحية قراءة عدادات RADIUS غير متاحة لحساب API.':'أمر مراقبة RADIUS غير متاح في هذا الإصدار أو لم يُرجع بيانات.';
   }
-  results.push({address:String(client.address||''),service:String(client.service||''),authenticationPort:Number(client['authentication-port'])||1812,accountingPort:Number(client['accounting-port'])||1813,comment:String(client.comment||''),disabled:['yes','true'].includes(String(client.disabled||'').toLowerCase()),status:monitor?'ok' as const:'unavailable' as const,reason:reason||null,pending:readCount(monitor,'pending'),requests:readCount(monitor,'requests'),accepts:readCount(monitor,'accepts'),rejects:readCount(monitor,'rejects'),resends:readCount(monitor,'resends'),timeouts:readCount(monitor,'timeouts'),badReplies:readCount(monitor,'bad-replies'),lastRequestRtt:String(monitor?.['last-request-rtt']||'')||null});
+  results.push({address:String(client.address||''),service:String(client.service||''),authenticationPort:Number(client['authentication-port'])||1812,accountingPort:Number(client['accounting-port'])||1813,comment:String(client.comment||''),realm:String(client.realm||'').trim().slice(0,128)||null,disabled:['yes','true'].includes(String(client.disabled||'').toLowerCase()),status:monitor?'ok' as const:'unavailable' as const,reason:reason||null,pending:readCount(monitor,'pending'),requests:readCount(monitor,'requests'),accepts:readCount(monitor,'accepts'),rejects:readCount(monitor,'rejects'),resends:readCount(monitor,'resends'),timeouts:readCount(monitor,'timeouts'),badReplies:readCount(monitor,'bad-replies'),lastRequestRtt:String(monitor?.['last-request-rtt']||'')||null});
  }
  return {status:results.some(item=>item.status==='ok')?'ok' as const:results.length?'unavailable' as const:'not_configured' as const,checkedAt,incoming,clients:results};
 }
@@ -387,6 +387,17 @@ async function saveNasApiSample(app:mysql.Connection,nasId:number,port:number,sa
  if(!sample.timezoneSync&&config.telemetryLatest?.timezoneSync)sample.timezoneSync=config.telemetryLatest.timezoneSync;
  const previousSample=config.telemetryLatest||{},previousClients=previousSample.radiusClients?.clients||[],radius=sample.radiusClients;
  if(radius&&Array.isArray(radius.clients)){
+  const expectedRealm=config.connectionMode==='direct'?undefined:sharedOvpnRealm(Number(config.environmentId));
+  if(expectedRealm){
+   const activeClients=radius.clients.filter((client:any)=>!client.disabled&&
+    client.authenticationPort===1812&&client.accountingPort===1813&&matchesNasRadiusClient(client,config,false));
+   const observed=[...new Set<string>(activeClients.map((client:any)=>client.realm).filter(Boolean))];
+   const status=!activeClients.length?'unavailable':
+    activeClients.every((client:any)=>client.realm===expectedRealm)?'match':
+    observed.length?'mismatch':'missing';
+   radius.realmCheck={expected:expectedRealm,observed,status};
+  }
+
   const [nasRows]:any=await app.query('SELECT name FROM lord_nas WHERE id=?',[nasId]);const nasName=String(nasRows[0]?.name||'NAS #'+nasId);
   const oldByKey=new Map(previousClients.map((client:any)=>[radiusClientKey(client),client]));
   const stateMap=config.radiusDiagnosticStates&&typeof config.radiusDiagnosticStates==='object'?config.radiusDiagnosticStates:{};
