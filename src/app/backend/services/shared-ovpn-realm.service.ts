@@ -1,0 +1,53 @@
+import type {PoolConnection,RowDataPacket} from 'mysql2/promise';
+
+const fail=(code:string):never=>{throw new Error(code);};
+
+function legacyRealms():Map<number,string>{
+ const setting=process.env.RADIUS_SHARED_OVPN_REALMS?.trim();
+ const realms=new Map<number,string>();
+ if(!setting)return realms;
+ for(const entry of setting.split(',')){
+  const match=/^([1-9][0-9]*):([a-z][a-z0-9-]{0,62})$/.exec(entry.trim());
+  if(!match)return fail('RADIUS_REALM_INVALID');
+  const environmentId=Number(match[1]),realm=match[2];
+  if(!Number.isSafeInteger(environmentId)||realms.has(environmentId)||[...realms.values()].includes(realm))fail('RADIUS_REALM_INVALID');
+  realms.set(environmentId,realm);
+ }
+ return realms;
+}
+
+// Existing deployments may still have the original rollout variable. Import
+// it only for environments without a central record and use that record thereafter.
+export async function readSharedOvpnRealms(central:PoolConnection){
+ async function read(){
+  const [rows]=await central.query<RowDataPacket[]>(
+   "SELECT setting_key,setting_value FROM platform_settings WHERE setting_group='radius_realm'",
+  );
+  const realms=new Map<number,string>();
+  for(const row of rows){
+   const value=typeof row.setting_value==='string'?JSON.parse(row.setting_value):row.setting_value;
+   const environmentId=Number(value?.environmentId);
+   if(!Number.isSafeInteger(environmentId)||environmentId<1||!/^[a-z][a-z0-9-]{0,62}$/.test(row.setting_key)||realms.has(environmentId))fail('RADIUS_REALM_INVALID');
+   realms.set(environmentId,row.setting_key);
+  }
+  return realms;
+ }
+ const current=await read();
+ const missing=[...legacyRealms()].filter(([id])=>!current.has(id));
+ if(!missing.length)return current;
+ for(const [id,realm] of missing){
+  await central.query(
+   `INSERT INTO platform_settings (setting_group,setting_key,setting_value,value_type,is_public)
+    SELECT 'radius_realm',?,JSON_OBJECT('environmentId',id,'tenantId',tenant_id),'json',0
+    FROM tenant_environments WHERE id=? AND archived_at IS NULL
+    ON DUPLICATE KEY UPDATE setting_key=setting_key`,[realm,id],
+  );
+ }
+ const imported=await read();
+ if(missing.some(([id])=>!imported.has(id)))fail('RADIUS_REALM_SCOPE');
+ return imported;
+}
+
+export async function readSharedOvpnRealm(central:PoolConnection,environmentId:number){
+ return (await readSharedOvpnRealms(central)).get(environmentId);
+}

@@ -1,8 +1,8 @@
 import type {PoolConnection} from 'mysql2/promise';
 import {db} from '../config/db';
 import {networkScope,withNetwork,validateLocalLicense} from './network-runtime.service';
-import {checkNetworkNasApi,readNetworkOvpn,routedOvpnApiTargets} from './network-ovpn.service';
-import {sharedOvpnRealms} from './nas-radius-no-nat.service';
+import {checkNetworkNasApi,readNetworkOvpn,reconcileRoutedOvpnSessions,routedOvpnApiTargets,routedOvpnSessionKey} from './network-ovpn.service';
+import {readSharedOvpnRealms} from './shared-ovpn-realm.service';
 import {assertNasResourceScope,nasResourceTag} from './nas-resource-scope.service';
 
 const lockName='radius-lord:nas-api-monitor';
@@ -20,7 +20,7 @@ export function startNasApiMonitorWorker(){
    central=await db.pool.getConnection();
    const [locks]:any=await central.query('SELECT GET_LOCK(?,0) acquired',[lockName]);locked=Number(locks[0]?.acquired)===1;if(!locked)return;
    const routedTargets=routedOvpnApiTargets();
-   const sharedEnvironments=[...sharedOvpnRealms().keys()];
+   const sharedEnvironments=[...(await readSharedOvpnRealms(central)).keys()];
    if(sharedEnvironments.length){
     const [tunnels]=await central.query<import('mysql2/promise').RowDataPacket[]>(
      'SELECT environment_id,tenant_nas_id,ovpn_gateway_id FROM nas_tunnels WHERE environment_id IN (?) AND tenant_nas_id IS NOT NULL AND archived_at IS NULL AND status NOT IN (?,?) ORDER BY environment_id,id',
@@ -33,6 +33,7 @@ export function startNasApiMonitorWorker(){
      }
     }
    }
+   const activeSessionKeys=new Set<string>();
    for(const routedTarget of routedTargets){
     if(stopped)break;
     try{
@@ -45,6 +46,7 @@ export function startNasApiMonitorWorker(){
       if(Number(scope.environment_id)===routedTarget.environmentId){
        await withNetwork(scope,async app=>{
         await validateLocalLicense(app,scope);
+        activeSessionKeys.add(routedOvpnSessionKey(scope,routedTarget.nasId,routedTarget.gatewayId));
         await checkNetworkNasApi(central!,app,routedTarget.nasId,scope,undefined,undefined,true,false,false,true);
        });
       }
@@ -56,6 +58,7 @@ export function startNasApiMonitorWorker(){
      }
     }
    }
+   if(!stopped)reconcileRoutedOvpnSessions(activeSessionKeys);
    const [environments]:any=await central.query(`SELECT t.id tenantId,t.slug,e.id environmentId,p.setting_value schedule,r.setting_value healthRequest
     FROM tenants t JOIN tenant_environments e ON e.id=(SELECT MAX(candidate.id) FROM tenant_environments candidate WHERE candidate.tenant_id=t.id AND candidate.archived_at IS NULL)
     LEFT JOIN platform_settings p ON p.setting_group='nas_api_monitor' AND p.setting_key=CONCAT('environment_',e.id)

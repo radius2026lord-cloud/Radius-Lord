@@ -4,7 +4,7 @@ import {nasResourceTag} from './nas-resource-scope.service';
 import type {RouterApi} from './routeros-api.service';
 
 type Scope={environmentId:number;nasId:number;tunnelAddress:string;resourceName?:string};
-type Input=Omit<Scope,'resourceName'>&{networkName?:string;radiusAddress:string;gatewayAddress:string;authPort:number;accountingPort:number};
+type Input=Omit<Scope,'resourceName'>&{networkName?:string;radiusAddress:string;gatewayAddress:string;authPort:number;accountingPort:number;realm?:string};
 type Rule=Record<string,string>;
 const fields='.id,comment,chain,action,protocol,src-address,dst-address,dst-port,disabled,invalid,dynamic,to-addresses,to-ports,src-port,in-interface,out-interface,src-address-list,dst-address-list,connection-mark,routing-mark';
 const host=(s:string)=>String(s||'').replace(/\/32$/,'');
@@ -34,28 +34,9 @@ const exactHost=(address:string)=>isIP(host(address))===4;
 const validMember=(row:Rule,s:Scope)=>row.list===environmentList(s)&&row.comment===memberMarker(s)&&host(row.address)===s.tunnelAddress&&!on(row.dynamic)&&Boolean(row['.id']);
 const memberships=(api:RouterApi)=>api.command('/ip/firewall/address-list/print',{'.proplist':memberFields});
 
-// Opt-in cutover for environments already provisioned with the shared policy.
-export function sharedOvpnRealms():Map<number,string>{
- const setting=process.env.RADIUS_SHARED_OVPN_REALMS?.trim();
- const realms=new Map<number,string>();
- if(!setting)return realms;
- for(const entry of setting.split(',')){
-  const match=/^([1-9][0-9]*):([a-z][a-z0-9-]{0,62})$/.exec(entry.trim());
-  if(!match)return fail('RADIUS_REALM_INVALID');
-  const environmentId=Number(match[1]),realm=match[2];
-  if(!Number.isSafeInteger(environmentId)||realms.has(environmentId)||[...realms.values()].includes(realm))fail('RADIUS_REALM_INVALID');
-  realms.set(environmentId,realm);
- }
- return realms;
-}
-
-export function sharedOvpnRealm(environmentId:number):string|undefined{
- return sharedOvpnRealms().get(environmentId);
-}
-
 function planRules(i:Input):Rule[]{
  const list=environmentList(i);
- const realm=sharedOvpnRealm(i.environmentId);
+ const realm=i.realm;
  const authPort=realm?1812:i.authPort,accountingPort=realm?1813:i.accountingPort;
  const comment=(label:string)=>networkResourceSlug(i.networkName)?i.networkName!.trim()+commentSuffix(list,label):shortComment(list,label);
  const udp={protocol:'udp','src-address-list':list,disabled:'no'};
