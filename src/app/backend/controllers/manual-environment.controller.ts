@@ -26,10 +26,17 @@ export async function listManualEnvironmentPlans(_req:AuthenticatedRequest,res:R
 
 const networkNamePattern=/^[A-Za-z0-9][A-Za-z0-9 -]{0,14}$/;
 const networkNameLock='radius-lord:manual-environment-name';
+function realmFromNetworkName(name:string){
+ const slug=networkResourceSlug(name);
+ return /^[0-9]/.test(slug)?'net-'+slug:slug;
+}
+
 async function networkNameTaken(connection:typeof db | PoolConnection,name:string){
+ const slug=networkResourceSlug(name);
  const [rows]:any=await connection.query(
-  "SELECT id FROM tenants WHERE slug=? OR TRIM(TRAILING '-' FROM REGEXP_REPLACE(LOWER(TRIM(name)), '[ -]+', '-'))=? LIMIT 1",
-  [networkResourceSlug(name),networkResourceSlug(name)],
+  `SELECT id FROM tenants WHERE slug=? OR TRIM(TRAILING '-' FROM REGEXP_REPLACE(LOWER(TRIM(name)), '[ -]+', '-'))=?
+   UNION ALL SELECT id FROM platform_settings WHERE setting_group='radius_realm' AND setting_key=? LIMIT 1`,
+  [slug,slug,realmFromNetworkName(name)],
  );
  return Boolean(rows[0]);
 }
@@ -127,6 +134,10 @@ export async function createManualEnvironment(req:AuthenticatedRequest,res:Respo
    [paymentCode,customerId,planId,deployment[0].id,planName,duration,deployment[0].name_ar,currency,JSON.stringify([]),JSON.stringify(limits)]);
   const order={id:result.insertId,customer_id:customerId,plan_id:planId,deployment_type_id:deployment[0].id,payment_purpose:'initial_subscription',duration_months_snapshot:duration,plan_limits_snapshot:limits,addons_snapshot:[],currency_code:currency};
   const central=await ensureCentralSubscription(conn,req,order,{name:networkName,slug:networkResourceSlug(networkName)});
+  await conn.query(
+   "INSERT INTO platform_settings (setting_group,setting_key,setting_value,value_type,is_public) VALUES ('radius_realm',?,?,'json',0)",
+   [realmFromNetworkName(networkName),JSON.stringify({environmentId:central.environmentId,tenantId:central.tenantId})],
+  );
   await saveEnvironmentNasLink(conn,central,nasLink);
   const jobId=await enqueueInitialEnvironment(conn,central,order.id,req.auth!.accountId);
   await writeAuditLog(req,{actionCode:'CREATE',entityTypeCode:'PROVISIONING_JOB',entityId:jobId,tenantId:central.tenantId,description:'اعتماد إداري لتجهيز بيئة دون تسجيل دفعة',metadata:{eventType:'manual_environment_requested',customerId,subscriptionId:central.subscriptionId,environmentId:central.environmentId,paymentOrderId:order.id,custom}},conn);
