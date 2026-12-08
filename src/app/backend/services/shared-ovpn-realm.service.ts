@@ -51,3 +51,25 @@ export async function readSharedOvpnRealms(central:PoolConnection){
 export async function readSharedOvpnRealm(central:PoolConnection,environmentId:number){
  return (await readSharedOvpnRealms(central)).get(environmentId);
 }
+
+// Called under the provisioning lock when an existing OVPN NAS requests its
+// managed script for the first time.
+export async function ensureSharedOvpnRealm(central:PoolConnection,environmentId:number,tenantId:number,name:string){
+ const current=await readSharedOvpnRealms(central);
+ const existing=current.get(environmentId);
+ if(existing)return existing;
+ const normalized=name.trim().toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-+|-+$/g,'');
+ const base=(/^[0-9]/.test(normalized)?'net-'+normalized:normalized).slice(0,63).replace(/-+$/,'');
+ const fallback='network-'+environmentId;
+ const used=new Set(current.values());
+ const realm=base&&!used.has(base)?base:fallback;
+ if(used.has(realm))fail('RADIUS_REALM_NAME_CONFLICT');
+ const [result]=await central.query<import('mysql2/promise').ResultSetHeader>(
+  `INSERT INTO platform_settings (setting_group,setting_key,setting_value,value_type,is_public)
+   SELECT 'radius_realm',?,JSON_OBJECT('environmentId',id,'tenantId',tenant_id),'json',0
+   FROM tenant_environments WHERE id=? AND tenant_id=? AND archived_at IS NULL`,
+  [realm,environmentId,tenantId],
+ );
+ if(result.affectedRows!==1)fail('RADIUS_REALM_SCOPE');
+ return realm;
+}
