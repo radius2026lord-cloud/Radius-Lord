@@ -658,16 +658,16 @@ class Console:
         self.events.put(('github-branches', sorted(set(branches))))
         self.events.put(('log', f'GitHub · عدد الفروع المتاحة: {len(branches)}\n'))
 
-    def github_head(self, project):
-        ref = 'refs/heads/' + self.project_branch(project)
+    def github_head(self, project, *, branch=None):
+        ref = 'refs/heads/' + (branch or self.project_branch(project))
         fields = self.run(['git', 'ls-remote', '--exit-code', 'origin', ref], project, timeout=60, env=self.github_environment()).split()
         if len(fields) != 2 or fields[1] != ref or not re.fullmatch(r'[a-f0-9]{40}', fields[0]):
             raise RuntimeError('تعذر تحديد commit الفرع على GitHub')
         return fields[0]
 
-    def synchronized_commit(self, project, report=False):
+    def synchronized_commit(self, project, report=False, *, branch=None):
         local = self.run(['git', 'rev-parse', 'HEAD'], project)
-        remote = self.github_head(project)
+        remote = self.github_head(project, branch=branch)
         if report or local != remote:
             self.events.put(('log', f'Windows المحلي · {local}\n'))
             self.events.put(('log', f'GitHub · {remote}\n'))
@@ -693,14 +693,50 @@ class Console:
         commit = self.synchronized_commit(project)
         self.events.put(('log', 'تطابق Windows وGitHub عند ' + commit + '\n'))
 
+    def pull_worktree(self, project, branch):
+        ref = 'refs/heads/' + branch
+        worktrees = {}
+        roots = []
+        for record in self.run(['git', 'worktree', 'list', '--porcelain', '-z'], project).split('\x00\x00'):
+            fields = dict(field.split(' ', 1) for field in record.split('\x00') if ' ' in field)
+            if 'worktree' in fields:
+                roots.append(pathlib.Path(fields['worktree']))
+                worktrees[fields.get('branch')] = fields['worktree']
+        if ref in worktrees:
+            return worktrees[ref]
+        root = roots[0]
+        identifier = hashlib.sha256(branch.encode('utf-8')).hexdigest()[:12]
+        target = root.with_name(root.name + '-branch-' + identifier)
+        if os.path.lexists(target):
+            raise RuntimeError('مسار مجلد الفرع محجوز. راجع المجلد: ' + str(target))
+        remote_ref = 'refs/remotes/origin/' + branch
+        self.run(['git', 'fetch', '--no-tags', 'origin', ref + ':' + remote_ref], project,
+                 stream=True, timeout=300, env=self.github_environment())
+        local_ref = self.run(['git', 'for-each-ref', '--format=%(refname)', ref], project).splitlines()
+        args = [branch] if ref in local_ref else ['--track', '-b', branch]
+        if ref in local_ref:
+            self.run(['git', 'worktree', 'add', str(target), *args], project, stream=True, timeout=300)
+        else:
+            self.run(['git', 'worktree', 'add', *args, str(target), remote_ref], project, stream=True, timeout=300)
+        return str(target)
+
     def pull(self, project, key, version, changes):
-        self.events.put(('log', 'جلب GitHub · التحقق من الفرع ونظافة مجلد العمل.\n'))
-        project = self.repository(project)
+        project = self.repository(project, require_clean=False, require_branch=False)
+        branch = self.project_branch(project)
+        original = project
+        if self.run(['git', 'branch', '--show-current'], project) != branch:
+            self.events.put(('log', 'جلب GitHub · تجهيز مجلد عمل مستقل للفرع ' + branch + '\n'))
+            project = self.pull_worktree(project, branch)
+        project = self.repository(project, require_branch=False)
+        if self.run(['git', 'branch', '--show-current'], project) != branch:
+            raise RuntimeError('تغيّر الفرع المحلي أثناء تجهيز مجلد العمل')
         self.validated = None
-        self.events.put(('log', 'جلب GitHub · تنزيل التغييرات وتحديث الفرع.\n'))
-        self.run(['git', 'pull', '--ff-only', 'origin', self.project_branch(project)], project, stream=True, timeout=300, env=self.github_environment())
-        self.events.put(('log', 'جلب GitHub · مقارنة معرّف commit المحلي بالفرع البعيد.\n'))
-        self.events.put(('log', 'تطابق Windows وGitHub عند ' + self.synchronized_commit(project) + '\n'))
+        self.run(['git', 'pull', '--ff-only', 'origin', 'refs/heads/' + branch], project,
+                 stream=True, timeout=300, env=self.github_environment())
+        self.events.put(('log', 'تطابق Windows وGitHub عند ' + self.synchronized_commit(project, branch=branch) + '\n'))
+        if self.project_key(original) != self.project_key(project):
+            self.events.put(('project-worktree', {'project': project, 'branch': branch}))
+            self.events.put(('log', 'مجلد العمل النشط · ' + project + '\n'))
 
     def build(self, project, key, version, changes):
         project = self.repository(project)

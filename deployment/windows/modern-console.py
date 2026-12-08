@@ -857,6 +857,12 @@ class Bridge(QObject):
                     self.connection_ready = False
                     self.send_event('access', False)
                 self.send_event(kind, value)
+            elif kind == 'project-worktree':
+                project, branch = value['project'], value['branch']
+                self.core.project_branches[self.core.project_key(project)] = branch
+                self.core.project.set(project)
+                self.core.save_preferences()
+                self.send_event(kind, value)
             elif kind == 'deploy-command':
                 QApplication.clipboard().setText(value)
                 self.send_event('notice', 'نُسخ أمر النشر. الصقه في الطرفية بحساب radiusdeploy.')
