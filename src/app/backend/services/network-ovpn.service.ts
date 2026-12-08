@@ -56,7 +56,15 @@ export async function purchasedNasCapacity(central:PoolConnection,scope:any){
 export async function saveNetworkOvpn(admin:mysql.Connection,app:mysql.Connection,snapshot:any){
  await admin.query("CREATE TABLE IF NOT EXISTS network_ovpn_settings (id TINYINT UNSIGNED NOT NULL PRIMARY KEY,configuration_snapshot JSON NOT NULL,synced_at DATETIME(6) NOT NULL,CONSTRAINT chk_network_ovpn_id CHECK(id=1 AND JSON_TYPE(configuration_snapshot)='OBJECT')) ENGINE=InnoDB");
  const [rows]:any=await app.query('SELECT configuration_snapshot FROM network_ovpn_settings WHERE id=1');
- if(rows[0]){const old=typeof rows[0].configuration_snapshot==='string'?JSON.parse(rows[0].configuration_snapshot):rows[0].configuration_snapshot;if(Object.keys(old).length!==Object.keys(snapshot).length||Object.keys(snapshot).some(k=>old[k]!==snapshot[k]))fail('NETWORK_OVPN_SNAPSHOT_CHANGED');}
+ if(rows[0]){
+  const old=typeof rows[0].configuration_snapshot==='string'?JSON.parse(rows[0].configuration_snapshot):rows[0].configuration_snapshot;
+  const shared=snapshot.connectionMode!=='direct'&&snapshot.authPort===1812&&snapshot.accountingPort===1813;
+  const comparable=shared?{...old,authPort:1812,accountingPort:1813}:old;
+  if(Object.keys(comparable).length!==Object.keys(snapshot).length||Object.keys(snapshot).some(k=>comparable[k]!==snapshot[k]))fail('NETWORK_OVPN_SNAPSHOT_CHANGED');
+  if(shared&&(old.authPort!==1812||old.accountingPort!==1813)){
+   await admin.query("UPDATE network_ovpn_settings SET configuration_snapshot=JSON_SET(configuration_snapshot,'$.authPort',1812,'$.accountingPort',1813),synced_at=NOW(6) WHERE id=1");
+  }
+ }
  else await app.query('INSERT INTO network_ovpn_settings VALUES (1,?,NOW(6))',[JSON.stringify(snapshot)]);
  await app.query('UPDATE network_settings SET radius_server_address=? WHERE id=1',[snapshot.radiusAddress]);
 }
@@ -98,7 +106,7 @@ export async function createNetworkNas(app:mysql.Connection,scope:any,managerId:
 
  const [count]:any=await app.query('SELECT COUNT(*) count FROM lord_nas WHERE archived_at IS NULL');if(snapshot.maxNas!==0&&Number(count[0].count)>=snapshot.maxNas+snapshot.additionalNas)fail('NAS_PLAN_LIMIT_REACHED');
  const [nas]:any=await app.query("INSERT INTO nas (nasname,shortname,type,secret,description) VALUES ('127.0.0.2',?,?,?,'Radius Lord managed OpenVPN')",[shortname,vendor,newNasSecret()]);
- const [local]:any=await app.query("INSERT INTO lord_nas (radius_nas_id,name,vendor,model,radius_services,coa_host,management_host,auth_port,acct_port,coa_port,is_enabled,location,description,created_by) VALUES (?,?,?,?,?,'127.0.0.2','127.0.0.2',?,?,?, ?,?,?,?)",[nas.insertId,name,vendor,model||null,services.join(','),snapshot.authPort,snapshot.accountingPort,3799,input.enabled===false?0:1,location||null,description||null,managerId]);
+ const [local]:any=await app.query("INSERT INTO lord_nas (radius_nas_id,name,vendor,model,radius_services,coa_host,management_host,auth_port,acct_port,coa_port,is_enabled,location,description,created_by) VALUES (?,?,?,?,?,'127.0.0.2','127.0.0.2',?,?,?, ?,?,?,?)",[nas.insertId,name,vendor,model||null,services.join(','),direct?snapshot.authPort:1812,direct?snapshot.accountingPort:1813,3799,input.enabled===false?0:1,location||null,description||null,managerId]);
  await app.query('INSERT INTO nas_management_credentials (lord_nas_id,username,password_encrypted,encryption_key_id,updated_by) VALUES (?,?,?,?,?)',[local.insertId,apiUsername,encryptProvisioningSecret(apiPassword),'gateway-key-v1',managerId]);
  await app.query("INSERT INTO nas_management_services (lord_nas_id,service_type,name,host,port,protocol,is_enabled,description) VALUES (?,'api','MikroTik API',NULL,?,'tcp',1,'Lord_Radius managed RouterOS API service')",[local.insertId,apiPort]);
  if(direct?.mode==='direct'){
@@ -127,7 +135,6 @@ export async function provisionNetworkNas(central:PoolConnection,app:mysql.Conne
    if(certs.length>1||certs.some(cert=>cert['common-name']!==t.certificate_reference||yes(cert.expired)||revoked(cert.revoked)))fail('OVPN_CLIENT_CERT_CONFLICT');
    if(certs[0]){const saved=typeof done[0].configuration_snapshot==='string'?JSON.parse(done[0].configuration_snapshot):done[0].configuration_snapshot;const expected=new X509Certificate(saved.clientCertificate).fingerprint256.replace(/:/g,'').toLowerCase();if(String(certs[0].fingerprint||'').replace(/:/g,'').toLowerCase()!==expected)fail('OVPN_CLIENT_CERT_CONFLICT');}
    if(secrets[0]&&secrets[0].comment!==marker)await api.command('/ppp/secret/set',{'.id':secrets[0]['.id'],comment:marker});
-   if(secrets.length===1&&certs.length===1&&!await readSharedOvpnRealm(central,Number(scope.environment_id)))await ensureNasRadiusNoNat(api,{networkName:scope.name,environmentId:Number(scope.environment_id),nasId,tunnelAddress:String(t.tunnel_address),radiusAddress:String(snapshot.radiusAddress),gatewayAddress:String(snapshot.serverAddress),authPort:Number(snapshot.authPort),accountingPort:Number(snapshot.accountingPort)});
    return secrets.length===1&&certs.length===1;
   });
   if(healthy)return;
@@ -166,7 +173,6 @@ export async function provisionNetworkNas(central:PoolConnection,app:mysql.Conne
  }
  const username=String(tunnel.tunnel_username),marker=ovpnTunnelComment(username,Number(scope.environment_id),nasId,tunnel.reservation_slot?Number(tunnel.reservation_slot):null);
  if(Number(tunnel.ovpn_gateway_id)!==snapshot.gatewayId||tunnel.certificate_reference!==username)fail('OVPN_TUNNEL_OWNERSHIP');
- if(!await readSharedOvpnRealm(central,Number(scope.environment_id)))await ensureNasRadiusNoNat(api,{networkName:scope.name,environmentId:Number(scope.environment_id),nasId,tunnelAddress:String(tunnel.tunnel_address),radiusAddress:String(snapshot.radiusAddress),gatewayAddress:String(snapshot.serverAddress),authPort:Number(snapshot.authPort),accountingPort:Number(snapshot.accountingPort)});
  const owned=await api.command('/ppp/secret/print',{'.proplist':'.id,name,comment,service,profile,remote-address,local-address'},['?name='+username]);
  if(owned.some(r=>!ownsOvpnComment(r.comment,username,Number(scope.environment_id),nasId,tunnel.reservation_slot?Number(tunnel.reservation_slot):null)||r.profile!==o.ppp_profile||r['remote-address']!==tunnel.tunnel_address||r.service!=='ovpn'))fail('OVPN_SECRET_CONFLICT');
  for(const secret of owned)if(secret.comment!==marker)await api.command('/ppp/secret/set',{'.id':secret['.id'],comment:marker});
@@ -206,7 +212,7 @@ export async function provisionNetworkNas(central:PoolConnection,app:mysql.Conne
   }
  }
  const previousConfiguration=done[0]?(typeof done[0].configuration_snapshot==='string'?JSON.parse(done[0].configuration_snapshot):done[0].configuration_snapshot):{};
- const configuration={...previousConfiguration,radiusConfigured:previousConfiguration.radiusConfigured===true,...snapshot,certificateName:username,caFingerprint:ca.fingerprint,caCertificate:caPem,clientCertificate:certPem,keyPassphraseEncrypted:encryptProvisioningSecret(passphrase)};
+ const configuration={...previousConfiguration,radiusConfigured:previousConfiguration.radiusConfigured===true,...snapshot,authPort:1812,accountingPort:1813,certificateName:username,caFingerprint:ca.fingerprint,caCertificate:caPem,clientCertificate:certPem,keyPassphraseEncrypted:encryptProvisioningSecret(passphrase)};
  await app.beginTransaction();try{
  await app.query('UPDATE nas SET nasname=?,server=? WHERE id=?',[tunnel.tunnel_address,'rl_env_'+scope.environment_id,local.radius_nas_id]);
  await app.query('UPDATE lord_nas SET coa_host=?,management_host=? WHERE id=?',[tunnel.tunnel_address,tunnel.tunnel_address,nasId]);
@@ -252,7 +258,7 @@ export async function networkNasScript(central:PoolConnection,app:mysql.Connecti
  }catch(error){await app.rollback();throw error;}
  assertNasResourceScope(c,scope,nasId);
  if(!c.radiusConfigured)fail('NAS_RADIUS_NOT_READY');
- await withGateway(central,Number(c.gatewayId),async api=>{await ensureNasRadiusNoNat(api,{realm:radiusRealm,networkName:scope.name,environmentId:Number(scope.environment_id),nasId,tunnelAddress:String(row.tunnel_address),radiusAddress:String(row.radius_server_address),gatewayAddress:String(c.serverAddress),authPort:Number(c.authPort),accountingPort:Number(c.accountingPort)});});
+ await withGateway(central,Number(c.gatewayId),async api=>{await ensureNasRadiusNoNat(api,{networkName:scope.name,environmentId:Number(scope.environment_id),nasId,tunnelAddress:String(row.tunnel_address),radiusAddress:String(row.radius_server_address),gatewayAddress:String(c.serverAddress)});});
  try{const directPath=await probeNasApiTcp(String(row.tunnel_address),Number(row.api_port));if(isPrivateIpv4(directPath.sourceAddress))row.api_direct_source_address=directPath.sourceAddress;}catch(error){const diagnostic=(error as Error&{diagnostics?:{sourceAddress?:string}}).diagnostics;if((error as Error).message==='NAS_API_TCP_REFUSED'&&diagnostic?.sourceAddress&&isPrivateIpv4(diagnostic.sourceAddress))row.api_direct_source_address=diagnostic.sourceAddress;}
  const coaPort=Number(row.coa_port),apiPort=Number(row.api_port),apiGatewaySource=String(row.api_tunnel_source_address??''),apiDirectSource=String(row.api_direct_source_address??'');if(!Number.isInteger(coaPort)||coaPort<1||coaPort>65535||!Number.isInteger(apiPort)||apiPort<1||apiPort>65535)fail('NAS_COA_PORT_INVALID');if(!isIpv4(apiGatewaySource)||apiDirectSource&&!isPrivateIpv4(apiDirectSource))fail('NAS_OVPN_SERVER_ADDRESS_INVALID');const apiSources=Array.from(new Set([apiGatewaySource,...(apiDirectSource?[apiDirectSource]:[])])),apiAllowedAddresses=apiSources.map((address:string)=>address+'/32').join(',');const radiusServices=String(row.radius_services||'ppp').split(',').filter((service:string)=>service==='ppp'||service==='hotspot');if(!radiusServices.length)fail('NAS_SERVICES_INVALID');
  assertNasResourceScope(c,scope,nasId);
@@ -275,7 +281,7 @@ export async function networkNasScript(central:PoolConnection,app:mysql.Connecti
  const radiusGatewayAddress=String(c.serverAddress);
  const managedRadiusAddresses=[...new Set([String(row.radius_server_address),radiusGatewayAddress])];
  const radiusAddressMatch=managedRadiusAddresses.map(address=>'address='+ros(address)).join(' or ');
- const radiusSetup=['# Lord_Radius: replace only the application managed RADIUS client','/radius remove [find where (comment=$rlLegacyScopeTag or ((comment="Lord_Rdius-Cloud" or comment="Lord_Radius" or comment=$rlScopeTag) and ('+radiusAddressMatch+') and ((authentication-port='+Number(c.authPort)+' and accounting-port='+Number(c.accountingPort)+') or (authentication-port=1812 and accounting-port=1813))))]','/radius add service='+radiusServices.join(',')+' protocol=udp address='+ros(radiusGatewayAddress)+' src-address='+ros(row.tunnel_address)+' authentication-port=1812 accounting-port=1813'+' realm='+ros(radiusRealm)+' secret='+ros(row.secret)+' timeout=3s disabled=no comment=$rlScopeTag','# Lord_Radius: enable RADIUS incoming CoA','/radius incoming set accept=yes port='+coaPort,...(radiusServices.includes('ppp')?['# Lord_Radius: enable PPP RADIUS authentication and accounting','/ppp aaa set use-radius=yes accounting=yes interim-update=3m']:[]),...(radiusServices.includes('hotspot')?['# Lord_Radius: enable Hotspot RADIUS without changing login methods','/ip hotspot profile set [find] use-radius=yes radius-accounting=yes radius-interim-update=3m']:[])];
+ const radiusSetup=['# Lord_Radius: replace only the application managed RADIUS client','/radius remove [find where (comment=$rlLegacyScopeTag or ((comment="Lord_Rdius-Cloud" or comment="Lord_Radius" or comment=$rlScopeTag) and ('+radiusAddressMatch+') and src-address='+ros(row.tunnel_address)+'))]','/radius add service='+radiusServices.join(',')+' protocol=udp address='+ros(radiusGatewayAddress)+' src-address='+ros(row.tunnel_address)+' authentication-port=1812 accounting-port=1813'+' realm='+ros(radiusRealm)+' secret='+ros(row.secret)+' timeout=3s disabled=no comment=$rlScopeTag','# Lord_Radius: enable RADIUS incoming CoA','/radius incoming set accept=yes port='+coaPort,...(radiusServices.includes('ppp')?['# Lord_Radius: enable PPP RADIUS authentication and accounting','/ppp aaa set use-radius=yes accounting=yes interim-update=3m']:[]),...(radiusServices.includes('hotspot')?['# Lord_Radius: enable Hotspot RADIUS without changing login methods','/ip hotspot profile set [find] use-radius=yes radius-accounting=yes radius-interim-update=3m']:[])];
  const routeSetup=[
   '/ip route remove [find where (comment=$rlLegacyScopeTag or comment=$rlScopeTag or comment="Lord_Radius" or comment="Lord_Rdius-Cloud") and gateway=$ovpnName and dst-address="127.0.0.1/32"]',
   '# Lord_Radius: route the CHR RADIUS endpoint and the FreeRADIUS CoA peer through OVPN',

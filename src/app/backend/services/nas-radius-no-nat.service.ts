@@ -4,7 +4,7 @@ import {nasResourceTag} from './nas-resource-scope.service';
 import type {RouterApi} from './routeros-api.service';
 
 type Scope={environmentId:number;nasId:number;tunnelAddress:string;resourceName?:string};
-type Input=Omit<Scope,'resourceName'>&{networkName?:string;radiusAddress:string;gatewayAddress:string;authPort:number;accountingPort:number;realm?:string};
+type Input=Omit<Scope,'resourceName'>&{networkName?:string;radiusAddress:string;gatewayAddress:string};
 type Rule=Record<string,string>;
 const fields='.id,comment,chain,action,protocol,src-address,dst-address,dst-port,disabled,invalid,dynamic,to-addresses,to-ports,src-port,in-interface,out-interface,src-address-list,dst-address-list,connection-mark,routing-mark';
 const host=(s:string)=>String(s||'').replace(/\/32$/,'');
@@ -36,8 +36,6 @@ const memberships=(api:RouterApi)=>api.command('/ip/firewall/address-list/print'
 
 function planRules(i:Input):Rule[]{
  const list=environmentList(i);
- const realm=i.realm;
- const authPort=realm?1812:i.authPort,accountingPort=realm?1813:i.accountingPort;
  const comment=(label:string)=>networkResourceSlug(i.networkName)?i.networkName!.trim()+commentSuffix(list,label):shortComment(list,label);
  const udp={protocol:'udp','src-address-list':list,disabled:'no'};
  const forward=(label:string,external:number,internal:number)=>({
@@ -45,9 +43,9 @@ function planRules(i:Input):Rule[]{
   'to-addresses':i.radiusAddress,'to-ports':String(internal),comment:comment(label),
  });
  return [
-  {...udp,chain:'srcnat',action:'accept','dst-address':i.radiusAddress+'/32','dst-port':authPort+','+accountingPort,comment:comment('NoNAT')},
-  forward('Auth',1812,authPort),
-  forward('Acct',1813,accountingPort),
+  {...udp,chain:'srcnat',action:'accept','dst-address':i.radiusAddress+'/32','dst-port':'1812,1813',comment:comment('NoNAT')},
+  forward('Auth',1812,1812),
+  forward('Acct',1813,1813),
  ];
 }
 
@@ -99,7 +97,7 @@ async function ensureEnvironmentRule(api:RouterApi,rules:Rule[],desired:Rule){
 // The caller holds the gateway lock and validates central NAS/tunnel ownership.
 export async function ensureNasRadiusNoNat(api:RouterApi,i:Input){
  validate(i);
- if([i.radiusAddress,i.gatewayAddress].some(address=>isIP(address)!==4||address==='0.0.0.0'||address.startsWith('127.'))||i.radiusAddress===i.gatewayAddress||[i.authPort,i.accountingPort].some(p=>!Number.isInteger(p)||p<1||p>65535)||i.authPort===i.accountingPort)fail('NAS_RADIUS_NAT_SCOPE_INVALID');
+ if([i.radiusAddress,i.gatewayAddress].some(address=>isIP(address)!==4||address==='0.0.0.0'||address.startsWith('127.'))||i.radiusAddress===i.gatewayAddress)fail('NAS_RADIUS_NAT_SCOPE_INVALID');
  const list=environmentList(i),marker=memberMarker(i);
  const verifyMembership=(rows:Rule[])=>{
   const managed=rows.filter(row=>managedList.test(row.list||''));

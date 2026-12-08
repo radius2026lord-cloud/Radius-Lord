@@ -41,10 +41,10 @@ import {env} from '../config/env';
 import {db} from '../config/db';
 import {networkScope,withNetwork,validateLocalLicense} from '../services/network-runtime.service';
 import {provisioningKey,decryptProvisioningSecret} from '../services/provisioning-secrets.service';
-import {ensureSharedOvpnRealm,readSharedOvpnRealm} from '../services/shared-ovpn-realm.service';
+import {ensureSharedOvpnRealm} from '../services/shared-ovpn-realm.service';
 import {readNetworkOvpn,createNetworkNas,provisionNetworkNas,networkNasScript,checkNetworkNasApi,nasRadiusClients,markNasRadiusConfigured,setNetworkNasEnabled,refreshNasLinks,updateNetworkNasDetails,updateDirectNasSettings} from '../services/network-ovpn.service';
 import {syncRadiusOvpnRoutes} from '../services/radius-ovpn-routes.service';
-import {readPrivateSetting,applyRadiusDatabase,radiusDatabaseHost} from '../services/radius-provision.service';
+import {readPrivateSetting,savePrivateSetting,applyRadiusDatabase,radiusDatabaseHost} from '../services/radius-provision.service';
 import {readUiPreferences,writeUiPreferences,readNetworkFollowUpSettings,writeNetworkFollowUpSettings} from '../controllers/ui-preferences.controller';
 const router=Router();
 const failed=new Map<string,{count:number;until:number}>();
@@ -225,9 +225,16 @@ async function syncNasRadius(central:any,app:any,scope:any,snapshot:any,scriptRe
  const state=await readPrivateSetting('environment_runtime','environment_'+scope.environment_id);if(!state||state.tenantId!==Number(scope.tenant_id)||state.subscriptionId!==Number(scope.subscription_id)||state.radiusServerId!==snapshot.radiusServerId)throw new Error('NAS_RADIUS_SCOPE');
  const [configs]:any=await central.query("SELECT setting_value FROM platform_settings WHERE id=? AND setting_group='free_radius'",[snapshot.radiusServerId]);if(!configs[0])throw new Error('RADIUS_NOT_FOUND');const radius=JSON.parse(configs[0].setting_value);
  const [servers]:any=await central.query('SELECT * FROM database_servers WHERE id=?',[scope.database_server_id]);if(!servers[0]||servers[0].tls_required||Number(radius.sshServerId)!==Number(state.radiusSshServerId))throw new Error('NAS_RADIUS_SCOPE');
- const realm=snapshot.connectionMode==='direct'?undefined:scriptRealm??await readSharedOvpnRealm(central,Number(scope.environment_id));
+ const realm=snapshot.connectionMode==='direct'?undefined:scriptRealm??await ensureSharedOvpnRealm(central,Number(scope.environment_id),Number(scope.tenant_id),String(scope.name??''));
  if(snapshot.connectionMode!=='direct')await syncRadiusOvpnRoutes(central,Number(radius.sshServerId),Number(scope.environment_id));
- await applyRadiusDatabase({sshServerId:radius.sshServerId,radiusHost:radius.host,databaseHost:await radiusDatabaseHost(servers[0],radius.host),databasePort:Number(servers[0].port),databaseName:scope.db_name,username:scope.radius_username,password:decryptProvisioningSecret(scope.radius_password_encrypted),authPort:state.authPort,accountingPort:state.accountingPort,name:'rl_env_'+scope.environment_id,realm,secret:decryptProvisioningSecret(state.radiusSecretEncrypted),clients:await nasRadiusClients(app)});
+ await applyRadiusDatabase({sshServerId:radius.sshServerId,radiusHost:radius.host,databaseHost:await radiusDatabaseHost(servers[0],radius.host),databasePort:Number(servers[0].port),databaseName:scope.db_name,username:scope.radius_username,password:decryptProvisioningSecret(scope.radius_password_encrypted),authPort:realm?1812:state.authPort,accountingPort:realm?1813:state.accountingPort,name:'rl_env_'+scope.environment_id,realm,secret:decryptProvisioningSecret(state.radiusSecretEncrypted),clients:await nasRadiusClients(app)});
+ if(realm){
+  if(state.authPort!==1812||state.accountingPort!==1813){
+   await savePrivateSetting('environment_runtime','environment_'+scope.environment_id,{...state,authPort:1812,accountingPort:1813});
+  }
+  await app.query("UPDATE network_ovpn_settings SET configuration_snapshot=JSON_SET(configuration_snapshot,'$.authPort',1812,'$.accountingPort',1813),synced_at=NOW(6) WHERE id=1");
+  await app.query("UPDATE lord_nas l JOIN nas_ovpn_connections c ON c.nas_id=l.id SET l.auth_port=1812,l.acct_port=1813,c.configuration_snapshot=JSON_SET(c.configuration_snapshot,'$.authPort',1812,'$.accountingPort',1813) WHERE l.archived_at IS NULL");
+ }
  await markNasRadiusConfigured(app);
 }
 router.get('/:slug/dashboard',async(req,res)=>{

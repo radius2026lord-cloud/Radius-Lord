@@ -1,3 +1,4 @@
+import {ensureSharedOvpnRealm} from './shared-ovpn-realm.service';
 import {isManagedTenantDatabaseName} from './nas-resource-identity.service';
 import {resolveNasRadiusAddress,repairNasRadiusAddress} from './nas-radius-address.service';
 import {readEnvironmentNasLink,directNasSchema} from './environment-nas-link.service';
@@ -44,10 +45,13 @@ export async function completeEnvironment(options:{central:PoolConnection;admin:
  const {central,admin,app,job,database:d,server,selection,step,audit}=options;
  const [rows]:any=await central.query(`SELECT t.id tenant_id,t.name,t.slug,t.license_number,s.id subscription_id,s.plan_limits_snapshot,s.duration_months_snapshot,dt.code deployment_code,p.plan_name_snapshot,c.full_name owner_name FROM tenants t JOIN subscriptions s ON s.tenant_id=t.id AND s.id=? JOIN payment_orders p ON p.id=? AND p.tenant_id=t.id AND p.subscription_id=s.id JOIN customers c ON c.id=t.customer_id JOIN deployment_types dt ON dt.id=s.deployment_type_id WHERE t.id=?`,[job.subscription_id,job.payment_order_id,job.tenant_id]);
  const scope=rows[0];if(!scope)fail('BOOTSTRAP_SCOPE_REQUIRED');if(scope.deployment_code!=='shared_cloud')fail('ENVIRONMENT_DEPLOYMENT_NOT_SUPPORTED');scope.environment_id=Number(job.environment_id);scope.additionalNas=await purchasedNasCapacity(central,scope);
+ const nasLink=await readEnvironmentNasLink(central,job);
+ const realm=nasLink.mode==='direct'?undefined:await ensureSharedOvpnRealm(central,Number(job.environment_id),Number(job.tenant_id),String(scope.name??''));
  const key='environment_'+job.environment_id;
  let state=await readPrivateSetting('environment_runtime',key);
  if(state&&(state.tenantId!==Number(job.tenant_id)||state.subscriptionId!==Number(job.subscription_id)||state.radiusServerId!==selection.radiusServerId))fail('BOOTSTRAP_STATE_CHANGED');
- if(!state){state={tenantId:Number(job.tenant_id),subscriptionId:Number(job.subscription_id),radiusServerId:selection.radiusServerId,username:'setup_'+randomBytes(8).toString('hex'),mustChangeCredentials:true,passwordEncrypted:encryptProvisioningSecret(randomBytes(24).toString('base64url')),radiusUsername:'rl_health_'+job.environment_id,radiusPasswordEncrypted:encryptProvisioningSecret(randomBytes(24).toString('hex')),radiusSecretEncrypted:encryptProvisioningSecret(randomBytes(32).toString('hex')),authPort:20000+Number(job.environment_id)*2,accountingPort:20001+Number(job.environment_id)*2};if(state.accountingPort>65535)fail('RADIUS_PORT_CAPACITY');await savePrivateSetting('environment_runtime',key,state);}
+ if(!state){state={tenantId:Number(job.tenant_id),subscriptionId:Number(job.subscription_id),radiusServerId:selection.radiusServerId,username:'setup_'+randomBytes(8).toString('hex'),mustChangeCredentials:true,passwordEncrypted:encryptProvisioningSecret(randomBytes(24).toString('base64url')),radiusUsername:'rl_health_'+job.environment_id,radiusPasswordEncrypted:encryptProvisioningSecret(randomBytes(24).toString('hex')),radiusSecretEncrypted:encryptProvisioningSecret(randomBytes(32).toString('hex')),authPort:realm?1812:20000+Number(job.environment_id)*2,accountingPort:realm?1813:20001+Number(job.environment_id)*2};if(state.accountingPort>65535)fail('RADIUS_PORT_CAPACITY');await savePrivateSetting('environment_runtime',key,state);}
+ if(realm){state.authPort=1812;state.accountingPort=1813;}
  const password=decryptProvisioningSecret(state.passwordEncrypted);
  await step('network_manager',async()=>{
   const [managers]:any=await app.query("SELECT id,username,password_hash FROM managers WHERE manager_type='principal' LIMIT 1");
@@ -58,7 +62,7 @@ export async function completeEnvironment(options:{central:PoolConnection;admin:
  const [radiusRows]:any=await db.query("SELECT setting_value FROM platform_settings WHERE id=? AND setting_group='free_radius'",[selection.radiusServerId]);const radiusConfig=radiusRows[0]?JSON.parse(radiusRows[0].setting_value):null;
  if(!radiusConfig||!radiusConfig.sshServerId||Number(radiusConfig.sshServerId)!==Number(selection.radiusSshServerId))fail('RADIUS_SSH_SELECTION_REQUIRED');
  if(server.tls_required)fail('RADIUS_AUTOMATION_REQUIRES_LOCAL_MYSQL_WITHOUT_TLS');
- const nasLink=await readEnvironmentNasLink(central,job);
+
  await step('network_ovpn',async()=>{
   let existingTransport=await readNetworkOvpn(app);
   if(existingTransport)existingTransport=await repairNasRadiusAddress(central,app,scope,existingTransport);
@@ -80,13 +84,16 @@ export async function completeEnvironment(options:{central:PoolConnection;admin:
  await step('network_radius',async()=>{
   state.radiusAccountHosts=await radiusAccountHosts(server,radiusConfig.host);state.radiusSshServerId=selection.radiusSshServerId;await savePrivateSetting('environment_runtime',key,state);
   await grantRadiusAccounts(admin,server,radiusConfig.host,d.radius_username,decryptProvisioningSecret(d.radius_password_encrypted),d.db_name);
-  const [checks]:any=await app.query("SELECT value FROM radcheck WHERE username=? AND attribute='Cleartext-Password'",[state.radiusUsername]);
-  if(checks.length&&checks.some((r:any)=>r.value!==decryptProvisioningSecret(state.radiusPasswordEncrypted)))fail('RADIUS_TEST_ACCOUNT_CONFLICT');
-  if(!checks.length)await app.query("INSERT INTO radcheck (username,attribute,op,value) VALUES (?,'Cleartext-Password',':=',?)",[state.radiusUsername,decryptProvisioningSecret(state.radiusPasswordEncrypted)]);
-  await applyRadiusDatabase({sshServerId:radiusConfig.sshServerId,radiusHost:radiusConfig.host,databaseHost:await radiusDatabaseHost(server,radiusConfig.host),databasePort:server.port,databaseName:d.db_name,username:d.radius_username,password:decryptProvisioningSecret(d.radius_password_encrypted),authPort:state.authPort,accountingPort:state.accountingPort,name:'rl_env_'+job.environment_id,secret:decryptProvisioningSecret(state.radiusSecretEncrypted),clients:await nasRadiusClients(app)});
+  if(!realm){
+   const [checks]:any=await app.query("SELECT value FROM radcheck WHERE username=? AND attribute='Cleartext-Password'",[state.radiusUsername]);
+   if(checks.length&&checks.some((r:any)=>r.value!==decryptProvisioningSecret(state.radiusPasswordEncrypted)))fail('RADIUS_TEST_ACCOUNT_CONFLICT');
+   if(!checks.length)await app.query("INSERT INTO radcheck (username,attribute,op,value) VALUES (?,'Cleartext-Password',':=',?)",[state.radiusUsername,decryptProvisioningSecret(state.radiusPasswordEncrypted)]);
+  }
+  await applyRadiusDatabase({sshServerId:radiusConfig.sshServerId,radiusHost:radiusConfig.host,databaseHost:await radiusDatabaseHost(server,radiusConfig.host),databasePort:server.port,databaseName:d.db_name,username:d.radius_username,password:decryptProvisioningSecret(d.radius_password_encrypted),authPort:state.authPort,accountingPort:state.accountingPort,name:'rl_env_'+job.environment_id,realm,secret:decryptProvisioningSecret(state.radiusSecretEncrypted),clients:await nasRadiusClients(app)});
   await markNasRadiusConfigured(app);
  },true);
  await step('network_radius_verify',async()=>{
+  if(realm)return; // The shared listener is checked during apply; live RADIUS requires a linked NAS.
   try {
    await verifyRadiusDatabase({host:radiusConfig.host,authPort:state.authPort,accountingPort:state.accountingPort,secretEncrypted:state.radiusSecretEncrypted,testUsername:state.radiusUsername,testPasswordEncrypted:state.radiusPasswordEncrypted},app);
   } finally {
