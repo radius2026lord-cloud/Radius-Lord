@@ -4,7 +4,7 @@ import {nasResourceTag} from './nas-resource-scope.service';
 import type {RouterApi} from './routeros-api.service';
 
 type Scope={environmentId:number;nasId:number;tunnelAddress:string;resourceName?:string};
-type Input=Omit<Scope,'resourceName'>&{networkName?:string;radiusAddress:string;gatewayAddress:string};
+type Input=Omit<Scope,'resourceName'>&{networkName:string;radiusAddress:string;gatewayAddress:string};
 type Rule=Record<string,string>;
 const fields='.id,comment,chain,action,protocol,src-address,dst-address,dst-port,disabled,invalid,dynamic,to-addresses,to-ports,src-port,in-interface,out-interface,src-address-list,dst-address-list,connection-mark,routing-mark';
 const host=(s:string)=>String(s||'').replace(/\/32$/,'');
@@ -24,7 +24,7 @@ const commentSuffix=(list:string,label:string)=>' | ENV-'+list.slice(listPrefix.
 function ownsEnvironmentComment(comment:string,list:string,label:string){
  const suffix=commentSuffix(list,label);
  return comment===shortComment(list,label)||comment===legacyComment(list,label)
-  || Boolean(comment?.endsWith(suffix)&&networkResourceSlug(comment.slice(0,-suffix.length)));
+  || Boolean(comment?.endsWith(suffix)&&(networkResourceSlug(comment.slice(0,-suffix.length))||/^[a-z][a-z0-9-]{0,62}$/.test(comment.slice(0,-suffix.length))));
 }
 const environmentRule=(rule:Rule,list:string)=>radiusLabels.some(label=>ownsEnvironmentComment(rule.comment,list,label));
 const memberMarker=(s:Scope)=>environmentList(s)+' | NAS-'+s.nasId;
@@ -36,7 +36,8 @@ const memberships=(api:RouterApi)=>api.command('/ip/firewall/address-list/print'
 
 function planRules(i:Input):Rule[]{
  const list=environmentList(i);
- const comment=(label:string)=>networkResourceSlug(i.networkName)?i.networkName!.trim()+commentSuffix(list,label):shortComment(list,label);
+ if(!/^[a-z][a-z0-9-]{0,62}$/.test(i.networkName))fail('RADIUS_REALM_SCOPE');
+ const comment=(label:string)=>i.networkName+commentSuffix(list,label);
  const udp={protocol:'udp','src-address-list':list,disabled:'no'};
  const forward=(label:string,external:number,internal:number)=>({
   ...udp,chain:'dstnat',action:'dst-nat','dst-address':i.gatewayAddress+'/32','dst-port':String(external),

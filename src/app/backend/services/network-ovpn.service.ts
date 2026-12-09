@@ -39,14 +39,15 @@ const legacyOvpnTunnelComment=(username:string,environmentId:number,nasId:number
  return slot?'Radius Lord env '+environmentId+' nas slot '+slot:'Radius Lord env '+environmentId+' nas '+nasId;
 };
 const ovpnTunnelComment=(username:string,environmentId:number,nasId:number,slot:number|null)=>isLicenseNasName(username)?username:nasId>0?nasResourceTag(environmentId,nasId):'Lord_Rdius-Cloud | ENV-'+environmentId+' | SLOT-'+slot;
-const namedOvpnComment=(network:unknown,username:string,environmentId:number,nasId:number,slot:number|null)=>{
+const namedOvpnComment=(network:unknown,environmentId:number,nasId:number)=>{
  const label=String(network??'').replace(/[\x00-\x1f|]/g,' ').trim().slice(0,120);
- const ownership=ovpnTunnelComment(username,environmentId,nasId,slot);
- return label&&nasId>0?label+' | OVPN | '+ownership:ownership;
+ if(!label)fail('RADIUS_REALM_SCOPE');
+ return label+' | OVPN | ENV-'+environmentId+' | NAS-'+nasId;
 };
 const ownsOvpnComment=(actual:string,username:string,environmentId:number,nasId:number,slot:number|null)=>{
  const ownership=ovpnTunnelComment(username,environmentId,nasId,slot);
- return actual===ownership||actual===legacyOvpnTunnelComment(username,environmentId,nasId,slot)||
+ const suffix=' | OVPN | ENV-'+environmentId+' | NAS-'+nasId;
+ return nasId>0&&String(actual??'').endsWith(suffix)||actual===ownership||actual===legacyOvpnTunnelComment(username,environmentId,nasId,slot)||
   (nasId>0&&(actual==='Lord_Rdius-Cloud | network_N'+nasId||String(actual??'').endsWith(' | OVPN | '+ownership)));
 };
 const ipNumber=(s:string)=>s.split('.').reduce((n,v)=>n*256+Number(v),0);
@@ -133,13 +134,14 @@ export async function provisionNetworkNas(central:PoolConnection,app:mysql.Conne
  assertNasResourceScope(snapshot,scope,nasId);
  const [locals]:any=await app.query('SELECT * FROM lord_nas WHERE id=? AND archived_at IS NULL',[nasId]);const local=locals[0];if(!local)fail('NAS_NOT_FOUND');
  if(snapshot.connectionMode==='direct'){const direct=await directNasRow(app,nasId);const config=typeof direct.configuration_snapshot==='string'?JSON.parse(direct.configuration_snapshot):direct.configuration_snapshot;assertNasResourceScope(config,scope,nasId);await reserveDirectNasEndpoint(central,scope,nasId,direct.management_address,Number(direct.port));return;}
+ const networkLabel=(await readSharedOvpnRealm(central,Number(scope.environment_id)))||scope.name;
  const [done]:any=await app.query('SELECT * FROM nas_ovpn_connections WHERE nas_id=?',[nasId]);
  if(done[0]){
   const healthy=await withGateway(central,snapshot.gatewayId,async(api,g)=>{
    if(g.server_tunnel_address!==snapshot.serverAddress)fail('OVPN_GATEWAY_SNAPSHOT_CHANGED');
    const [bound]:any=await central.query('SELECT * FROM nas_tunnels WHERE id=? AND environment_id=? AND tenant_nas_id=? AND ovpn_gateway_id=?',[done[0].central_tunnel_id,scope.environment_id,nasId,snapshot.gatewayId]);const t=bound[0];if(!t||t.tunnel_address!==done[0].tunnel_address||t.tunnel_username!==done[0].tunnel_username)fail('NAS_CENTRAL_TUNNEL_MISMATCH');
    const secrets=await api.command('/ppp/secret/print',{'.proplist':'.id,name,comment,remote-address,profile,service,disabled'},['?name='+t.tunnel_username]);
-   const marker=namedOvpnComment(scope.name,t.tunnel_username,Number(scope.environment_id),nasId,t.reservation_slot);
+   const marker=namedOvpnComment(networkLabel,Number(scope.environment_id),nasId);
    if(secrets.length>1||secrets.some(secret=>!ownsOvpnComment(secret.comment,t.tunnel_username,Number(scope.environment_id),nasId,t.reservation_slot)||secret['remote-address']!==t.tunnel_address||secret.profile!==snapshot.profile||secret.service!=='ovpn'||yes(secret.disabled)))fail('OVPN_SECRET_CONFLICT');
    const certs=await api.command('/certificate/print',{'.proplist':'name,common-name,fingerprint,expired,revoked'},['?name='+t.certificate_reference]);
    if(certs.length>1||certs.some(cert=>cert['common-name']!==t.certificate_reference||yes(cert.expired)||revoked(cert.revoked)))fail('OVPN_CLIENT_CERT_CONFLICT');
@@ -181,7 +183,7 @@ export async function provisionNetworkNas(central:PoolConnection,app:mysql.Conne
  const [insert]:any=await central.query("INSERT INTO nas_tunnels (environment_id,ovpn_gateway_id,tenant_nas_id,reservation_slot,tunnel_username,tunnel_password_encrypted,tunnel_address,certificate_reference,status) VALUES (?,?,?,?,?,?,?,?,'provisioning')",[scope.environment_id,snapshot.gatewayId,nasId,slot,username,password,address,username]);
  [reservations]=await central.query('SELECT * FROM nas_tunnels WHERE id=?',[insert.insertId]);tunnel=reservations[0];
  }
- const username=String(tunnel.tunnel_username),marker=namedOvpnComment(scope.name,username,Number(scope.environment_id),nasId,tunnel.reservation_slot?Number(tunnel.reservation_slot):null);
+ const username=String(tunnel.tunnel_username),marker=namedOvpnComment(networkLabel,Number(scope.environment_id),nasId);
  if(Number(tunnel.ovpn_gateway_id)!==snapshot.gatewayId||tunnel.certificate_reference!==username)fail('OVPN_TUNNEL_OWNERSHIP');
  const owned=await api.command('/ppp/secret/print',{'.proplist':'.id,name,comment,service,profile,remote-address,local-address'},['?name='+username]);
  if(owned.some(r=>!ownsOvpnComment(r.comment,username,Number(scope.environment_id),nasId,tunnel.reservation_slot?Number(tunnel.reservation_slot):null)||r.profile!==o.ppp_profile||r['remote-address']!==tunnel.tunnel_address||r.service!=='ovpn'))fail('OVPN_SECRET_CONFLICT');
@@ -332,14 +334,14 @@ export async function networkNasScript(central:PoolConnection,app:mysql.Connecti
   ':local rlApiRouteTag '+ros(legacyScopeTag+' | API-Route'),
   '# Lord Radius: NAS OpenVPN client and RADIUS | Realm '+radiusRealm+' | UDP/1812 + UDP/1813',
   '# Keep this file private; it contains device credentials.',
-  ':local ovpnName '+ros(name),
+  ':local ovpnName '+ros(radiusRealm+'-N'+nasId),
   ...ownershipPreflight,
   ':set rlStage "device clock"',
   '/system clock set time-zone-name='+ros(networkTimezone)+' time-zone-autodetect=no',
   ':set rlStage "OVPN interface discovery"',
   ':local rlOvpnCipher "aes256-cbc"',
   ':if ([:pick [/system resource get version] 0 2] = "6.") do={ :set rlOvpnCipher "aes256" }',
-  ':local rlOvpnIds [/interface ovpn-client find where user='+ros(row.tunnel_username)+' and (name=$ovpnName or comment=$rlScopeTag or comment=$rlLegacyScopeTag or comment="Lord_Radius" or comment="Lord_Rdius-Cloud" or comment='+ros('Lord_Rdius-Cloud | network_N'+nasId)+' or comment='+ros('network_N'+nasId)+')]',
+  ':local rlOvpnIds [/interface ovpn-client find where user='+ros(row.tunnel_username)+' and (name=$ovpnName or name='+ros(name)+' or comment=$rlScopeTag or comment=$rlLegacyScopeTag or comment="Lord_Radius" or comment="Lord_Rdius-Cloud" or comment='+ros('Lord_Rdius-Cloud | network_N'+nasId)+' or comment='+ros('network_N'+nasId)+')]',
   ':if ([:len $rlOvpnIds] > 1) do={ :error "Lord Radius: more than one managed OVPN client" }',
   ':set rlStage "certificate import"',
   ':local rlCertIds [/certificate find where common-name='+ros(name)+' and private-key=yes]',
@@ -377,7 +379,7 @@ export async function networkNasScript(central:PoolConnection,app:mysql.Connecti
  // One lexical scope is required when pasted into the RouterOS terminal.
  return '{\r\n'+lines.join('\r\n')+'\r\n}\r\n';
 }
-export async function activateNasRadiusForwarding(central:PoolConnection,app:mysql.Connection,scope:any,nasId:number){
+export async function activateNasRadiusForwarding(central:PoolConnection,app:mysql.Connection,scope:any,nasId:number,realm:string){
  const [rows]=await app.query<import('mysql2/promise').RowDataPacket[]>(
   'SELECT tunnel_address,radius_server_address,configuration_snapshot FROM nas_ovpn_connections WHERE nas_id=?',[nasId],
  );
@@ -386,7 +388,7 @@ export async function activateNasRadiusForwarding(central:PoolConnection,app:mys
  assertNasResourceScope(config,scope,nasId);
  if(!config.radiusConfigured)return fail('NAS_RADIUS_NOT_READY');
  await withGateway(central,Number(config.gatewayId),async api=>{
-  await ensureNasRadiusNoNat(api,{networkName:scope.name,environmentId:Number(scope.environment_id),nasId,
+  await ensureNasRadiusNoNat(api,{networkName:realm,environmentId:Number(scope.environment_id),nasId,
    tunnelAddress:String(row.tunnel_address),radiusAddress:String(row.radius_server_address),gatewayAddress:String(config.serverAddress)});
  });
 }

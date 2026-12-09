@@ -308,7 +308,7 @@ router.post('/:slug/nas/:id/script',async(req,res)=>{
    stage="مزامنة FreeRADIUS";
    await syncNasRadius(central,app,scope,snapshot,realm);
    stage="تجهيز قواعد RADIUS على CHR";
-   await activateNasRadiusForwarding(central,app,scope,id);
+   await activateNasRadiusForwarding(central,app,scope,id,realm);
    return script;
   });
   res.setHeader('Cache-Control','no-store, private');res.setHeader('Pragma','no-cache');
