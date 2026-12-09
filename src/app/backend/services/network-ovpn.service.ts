@@ -324,9 +324,56 @@ export async function networkNasScript(central:PoolConnection,app:mysql.Connecti
  ':if ([:len $rlExistingInterface] > 1) do={ :error "OpenVPN interface is ambiguous" }',
  ':if ([:len $rlExistingInterface] = 1) do={ :local rlInterfaceId [:pick $rlExistingInterface 0]; :if ([/interface ovpn-client get $rlInterfaceId user] != '+ros(row.tunnel_username)+') do={ :error "OpenVPN interface belongs to another account" } }',
  ];
- const lines=[':local rlScopeTag '+ros(nasComment),':local rlLegacyScopeTag '+ros(legacyScopeTag),':local rlApiRouteTag '+ros(legacyScopeTag+' | API-Route'),'# Lord_Radius: managed API, OpenVPN, RADIUS and monitoring. Import on RouterOS 6.43+ / 7.','# Keep this file private; it contains API, RADIUS and tunnel credentials.','# RADIUS UDP/1812 + UDP/1813 | Realm '+radiusRealm,':local ovpnName '+ros(name),...ownershipPreflight,'/system clock set time-zone-name='+ros(networkTimezone)+' time-zone-autodetect=no',...apiSetup,...radiusSetup,...telemetrySetup,':local rlOvpnCipher "aes256-cbc"',':if ([:pick [/system resource get version] 0 2] = "6.") do={ :set rlOvpnCipher "aes256" }',':local managedOvpnIds [/interface ovpn-client find where comment='+ros(nasComment)+' and user='+ros(row.tunnel_username)+']',':if ([:len $managedOvpnIds] = 0) do={ :set managedOvpnIds [/interface ovpn-client find where comment='+ros('Lord_Rdius-Cloud | network_N'+nasId)+' and user='+ros(row.tunnel_username)+'] }',':if ([:len $managedOvpnIds] = 0) do={ :set managedOvpnIds [/interface ovpn-client find where comment='+ros('network_N'+nasId)+' and user='+ros(row.tunnel_username)+'] }',':if ([:len $managedOvpnIds] = 0) do={ :set managedOvpnIds [/interface ovpn-client find where (comment=$rlScopeTag or comment=$rlLegacyScopeTag or comment="Lord_Rdius-Cloud") and user='+ros(row.tunnel_username)+'] }',':if ([:len $managedOvpnIds] > 1) do={ :error "Lord_Radius OpenVPN client is ambiguous" }',':if ([:len $managedOvpnIds] = 1) do={',':local managedOvpnId [:pick $managedOvpnIds 0]',':local namedOvpnIds [/interface ovpn-client find where name=$ovpnName]',':if ([:len $namedOvpnIds] > 1) do={ :error "OpenVPN interface name is ambiguous" }',':if ([:len $namedOvpnIds] = 1) do={ :if ([:pick $namedOvpnIds 0] != $managedOvpnId) do={ :error "OpenVPN interface name is already in use" } }',':local existingCertIds [/certificate find where common-name='+ros(name)+' and private-key=yes]',':if ([:len $existingCertIds] != 1) do={ :error "Client certificate missing or ambiguous" }',':local existingClientCert [:pick $existingCertIds 0]',...tagClientCertificate('$existingClientCert'),':set existingClientCert [/certificate get $existingClientCert name]',':put "Lord_Radius: repairing the existing managed OpenVPN client."','/interface ovpn-client set $managedOvpnId name=$ovpnName connect-to='+ros(row.server_host)+' port='+row.server_port+' mode=ip protocol=tcp user='+ros(row.tunnel_username)+' password='+ros(decryptProvisioningSecret(row.tunnel_password_encrypted))+' profile=default certificate=$existingClientCert verify-server-certificate=yes tls-version=any auth=sha1 cipher=$rlOvpnCipher use-peer-dns=no add-default-route=no route-nopull=no disabled=no comment='+ros(nasComment),...routeSetup,...apiRouteSetup,...coaUpdate,'} else={',':if ([:len [/interface ovpn-client find where name=$ovpnName]] > 0) do={ :error "An unmanaged OpenVPN client already uses the Lord_Radius interface name" }'];
+ const lines=[
+  ':local rlStage "ownership checks"',
+  ':do {',
+  ':local rlScopeTag '+ros(nasComment),
+  ':local rlLegacyScopeTag '+ros(legacyScopeTag),
+  ':local rlApiRouteTag '+ros(legacyScopeTag+' | API-Route'),
+  '# Lord Radius: NAS OpenVPN client and RADIUS | Realm '+radiusRealm+' | UDP/1812 + UDP/1813',
+  '# Keep this file private; it contains device credentials.',
+  ':local ovpnName '+ros(name),
+  ...ownershipPreflight,
+  ':set rlStage "device clock"',
+  '/system clock set time-zone-name='+ros(networkTimezone)+' time-zone-autodetect=no',
+  ':set rlStage "OVPN interface discovery"',
+  ':local rlOvpnCipher "aes256-cbc"',
+  ':if ([:pick [/system resource get version] 0 2] = "6.") do={ :set rlOvpnCipher "aes256" }',
+  ':local rlOvpnIds [/interface ovpn-client find where user='+ros(row.tunnel_username)+' and (name=$ovpnName or comment=$rlScopeTag or comment=$rlLegacyScopeTag or comment="Lord_Radius" or comment="Lord_Rdius-Cloud" or comment='+ros('Lord_Rdius-Cloud | network_N'+nasId)+' or comment='+ros('network_N'+nasId)+')]',
+  ':if ([:len $rlOvpnIds] > 1) do={ :error "Lord Radius: more than one managed OVPN client" }',
+  ':set rlStage "certificate import"',
+  ':local rlCertIds [/certificate find where common-name='+ros(name)+' and private-key=yes]',
+  ':if ([:len $rlCertIds] = 0 or [:len [/certificate find where fingerprint='+ros(c.caFingerprint)+']] = 0) do={',
+ ];
  for(const [suffix,value] of [['ca',c.caCertificate],['client',c.clientCertificate],['key',decryptProvisioningSecret(row.client_private_key_encrypted)]]){const file=name+'_'+suffix;lines.push('# Lord_Radius: import managed OpenVPN certificate material','/file print file='+ros(file),':delay 1s','/file set [find where name='+ros(file+'.txt')+'] contents='+ros(value),'/certificate import file-name='+ros(file+'.txt')+' passphrase='+ros(suffix==='key'?decryptProvisioningSecret(c.keyPassphraseEncrypted):''),'/file remove [find where name='+ros(file+'.txt')+']');}
- lines.push('# Lord_Radius: trust the project CA and establish the managed OpenVPN tunnel','/certificate set [find where fingerprint='+ros(c.caFingerprint)+'] trusted=yes',':local newCertIds [/certificate find where common-name='+ros(name)+' and private-key=yes]',':if ([:len $newCertIds] != 1) do={ :error "Client certificate missing or ambiguous" }',':local newClientCert [:pick $newCertIds 0]',...tagClientCertificate('$newClientCert'),':set newClientCert [/certificate get $newClientCert name]','/interface ovpn-client add name=$ovpnName connect-to='+ros(row.server_host)+' port='+row.server_port+' mode=ip protocol=tcp user='+ros(row.tunnel_username)+' password='+ros(decryptProvisioningSecret(row.tunnel_password_encrypted))+' profile=default certificate=$newClientCert cipher=$rlOvpnCipher auth=sha1 verify-server-certificate=yes add-default-route=no use-peer-dns=no disabled=no comment='+ros(nasComment),...routeSetup,...apiRouteSetup,...coaUpdate,':put "Lord_Radius configuration imported. Verify API and RADIUS from the dashboard."','}');
+ lines.push(
+  '}',
+  ':set rlStage "certificate and private key verification"',
+  ':local rlCaIds [/certificate find where fingerprint='+ros(c.caFingerprint)+']',
+  ':if ([:len $rlCaIds] != 1) do={ :error "Lord Radius: OVPN CA certificate missing or ambiguous" }',
+  '/certificate set [:pick $rlCaIds 0] trusted=yes',
+  ':set rlCertIds [/certificate find where common-name='+ros(name)+' and private-key=yes]',
+  ':if ([:len $rlCertIds] != 1) do={ :error "Lord Radius: OVPN client certificate or private key missing or ambiguous" }',
+  ':local rlClientCert [:pick $rlCertIds 0]',
+  ...tagClientCertificate('$rlClientCert'),
+  ':set rlClientCert [/certificate get $rlClientCert name]',
+ );
+ const ovpnOptions=' name=$ovpnName connect-to='+ros(row.server_host)+' port='+Number(row.server_port)+' mode=ip protocol=tcp user='+ros(row.tunnel_username)+' password='+ros(decryptProvisioningSecret(row.tunnel_password_encrypted))+' profile=default certificate=$rlClientCert cipher=$rlOvpnCipher auth=sha1 verify-server-certificate=yes add-default-route=no use-peer-dns=no disabled=no comment=$rlScopeTag';
+ lines.push(
+  ':set rlStage "OVPN client setup"',
+  ':if ([:len $rlOvpnIds] = 0) do={',
+  '/interface ovpn-client add'+ovpnOptions,
+  '} else={',
+  '/interface ovpn-client set [:pick $rlOvpnIds 0]'+ovpnOptions,
+  '}',
+  ':set rlStage "return routes"', ...routeSetup,...apiRouteSetup,
+  ':set rlStage "CoA setup"', ...coaUpdate,
+  ':set rlStage "API access"', ...apiSetup,
+  ':set rlStage "RADIUS and Realm"', ...radiusSetup,
+  ':set rlStage "monitoring cleanup"', ...telemetrySetup,
+  '} on-error={ :local msg ("LORD_RADIUS failed at " . $rlStage); :log error $msg; :error $msg }',
+  ':put "Lord Radius: OpenVPN client and RADIUS configured."',
+ );
  // One lexical scope is required when pasted into the RouterOS terminal.
  return '{\r\n'+lines.join('\r\n')+'\r\n}\r\n';
 }
