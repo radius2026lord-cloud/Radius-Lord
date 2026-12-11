@@ -406,7 +406,8 @@ async function readRadiusClientDiagnostics(api:RouterApi){
  try{clients=await api.command('/radius/print',{'.proplist':'.id,address,service,authentication-port,accounting-port,disabled,comment,realm'});}catch{return {status:'unavailable' as const,checkedAt,reason:'تعذر قراءة قائمة خوادم RADIUS عبر API.',incoming,clients:[]};}
  const readCount=(row:any,key:string):number|null=>{const value=Number(row?.[key]);return Number.isFinite(value)&&value>=0?value:null;};
  const results=[];
- for(const client of clients.slice(0,8)){
+ const managed=clients.filter(client=>String(client.comment||'').toUpperCase()==='LORD_RADIUS');
+ for(const client of managed){
   const id=String(client['.id']||'');
   let monitor:any=null,reason:string|undefined;
   if(!id)reason='معرّف خادم RADIUS غير متاح.';
@@ -423,16 +424,30 @@ async function readRadiusClientDiagnostics(api:RouterApi){
  }
  return {status:results.some(item=>item.status==='ok')?'ok' as const:results.length?'unavailable' as const:'not_configured' as const,checkedAt,incoming,clients:results};
 }
-async function readNasApiSample(api:RouterApi){
+const deviceIdentities=new WeakMap<RouterApi,{name:string;expires:number}>();
+async function readNasResources(api:RouterApi){
+ const cached=deviceIdentities.get(api);
+ if(!cached||cached.expires<Date.now()){
+  let name='';
+  try{
+   const [identity]=await api.command('/system/identity/print',{'.proplist':'name'});
+   name=String(identity?.name||'').slice(0,100);
+  }catch{/* An account may only have access to resource data. */}
+  deviceIdentities.set(api,{name,expires:Date.now()+60000});
+ }
  const [resource]=await api.command('/system/resource/print',{'.proplist':'cpu-load,free-memory,total-memory,version,board-name,uptime'});
  if(!resource)fail('NAS_API_EMPTY_RESPONSE');
  let temperature:number|null=null;
- try{const health=await api.command('/system/health/print');const entry=health.find(item=>/temperature/i.test(item.name??''));if(entry?.value){const value=Number(String(entry.value).replace(/[^0-9.+-]/g,''));if(Number.isFinite(value))temperature=value;}}catch{/* Some RouterOS boards do not expose health data. */}
+ try{const health=await api.command('/system/health/print');const entry=health.find(item=>/temperature/i.test(item.name??''));const raw=entry?.value??health[0]?.temperature;const value=parseFloat(String(raw));if(Number.isFinite(value))temperature=value;}catch{/* Some RouterOS boards do not expose health data. */}
  const cpu=Number(resource['cpu-load']),freeMemory=Number(resource['free-memory']),totalMemory=Number(resource['total-memory']);
  if(!Number.isFinite(cpu)||!Number.isFinite(freeMemory)||!Number.isFinite(totalMemory)||totalMemory<=0||freeMemory<0||freeMemory>totalMemory)fail('NAS_API_INVALID_RESPONSE');
- const radiusClients=await readRadiusClientDiagnostics(api);
- return {receivedAt:new Date().toISOString(),cpu,freeMemory,totalMemory,temperature,version:String(resource.version||'').slice(0,40),board:String(resource['board-name']||'').slice(0,100),uptime:String(resource.uptime||'').slice(0,40),radiusClients};
+ return {identity:deviceIdentities.get(api)?.name,receivedAt:new Date().toISOString(),cpu,freeMemory,totalMemory,temperature,version:String(resource.version||'').slice(0,40),board:String(resource['board-name']||'').slice(0,100),uptime:String(resource.uptime||'').slice(0,40)};
 }
+async function readNasApiSample(api:RouterApi){
+ const resources=await readNasResources(api);
+ return {...resources,radiusClients:await readRadiusClientDiagnostics(api)};
+}
+
 async function syncNasTimezone(api:RouterApi,timezone:string){
  const configured=String(timezone||'Asia/Damascus').trim();
  try{new Intl.DateTimeFormat('en',{timeZone:configured}).format();}catch{return {status:'invalid' as const,configured,routerTimezone:null as string|null,autoDetect:null as string|null};}
@@ -475,6 +490,8 @@ async function saveNasApiSample(app:mysql.Connection,nasId:number,port:number,sa
  const previousSample=config.telemetryLatest||{},previousClients=previousSample.radiusClients?.clients||[],radius=sample.radiusClients;
  if(radius&&Array.isArray(radius.clients)){
   const expectedRealm=sample.expectedRealm;
+  radius.clients=radius.clients.filter((client:any)=>String(client.comment||'').toUpperCase()==='LORD_RADIUS');
+  radius.status=radius.clients.some((client:any)=>client.status==='ok')?'ok':radius.clients.length||radius.reason?'unavailable':'not_configured';
   if(expectedRealm){
    const activeClients=radius.clients.filter((client:any)=>!client.disabled&&
     client.authenticationPort===1812&&client.accountingPort===1813&&matchesNasRadiusClient(client,config,false));
@@ -763,13 +780,13 @@ function closeRoutedOvpnSession(key:string){
  routedOvpnSessions.delete(key);
 }
 
-async function checkRoutedOvpnApi(central:PoolConnection,app:mysql.Connection,scope:any,nasId:number,tunnel:any,row:any,port:number,monitorUsername:string|undefined,liveRead:boolean,queueRead:boolean,includeMonitorPing:boolean,maintainRoutedSession:boolean,sessionAction?:NasSessionAction,expectedRealm?:string){
+async function checkRoutedOvpnApi(central:PoolConnection,app:mysql.Connection,scope:any,nasId:number,tunnel:any,row:any,port:number,monitorUsername:string|undefined,liveRead:boolean|'resources'|'diagnose',queueRead:boolean,includeMonitorPing:boolean,maintainRoutedSession:boolean,sessionAction?:NasSessionAction,expectedRealm?:string){
  const gatewayId=Number(tunnel.ovpn_gateway_id),key=routedOvpnSessionKey(scope,nasId,gatewayId);
  const host=String(tunnel.tunnel_address);
  if(!isPrivateIpv4(host))fail('NAS_API_ROUTED_PRIVATE_ADDRESS_REQUIRED');
  const identity=createHash('sha256').update(JSON.stringify([tunnel.id,tunnel.tunnel_username,host,port,row.username,row.password_encrypted])).digest('hex');
  let session=routedOvpnSessions.get(key);
- if(maintainRoutedSession||session?.identity!==identity||!session?.api.isOpen){
+ if(liveRead==='diagnose'||maintainRoutedSession||session?.identity!==identity||!session?.api.isOpen){
   const connected=await withGateway(central,gatewayId,async gatewayApi=>{
    const active=await gatewayApi.command('/ppp/active/print',{'.proplist':'name,address,service'});
    const matching=active.filter(entry=>entry.address===host);
@@ -777,14 +794,18 @@ async function checkRoutedOvpnApi(central:PoolConnection,app:mysql.Connection,sc
   });
   if(!connected){closeRoutedOvpnSession(key);fail('NAS_OVPN_TUNNEL_NOT_CONNECTED');}
  }
- if(session?.identity!==identity||!session?.api.isOpen){
-  closeRoutedOvpnSession(key);
+ if(liveRead==='diagnose'||session?.identity!==identity||!session?.api.isOpen){
   const startedAt=Date.now();
   const password=decryptProvisioningSecret(row.password_encrypted);
   const api=await RouterApi.connect({host,port,username:String(row.username),password,secure:false}).catch(error=>{
    if(error instanceof Error&&error.message.startsWith('فشل تسجيل الدخول'))fail('NAS_API_LOGIN_FAILED');
+   const code=(error as NodeJS.ErrnoException).code;
+   if(code==='ECONNREFUSED')return fail('NAS_API_TCP_REFUSED');
+   if(code==='ETIMEDOUT')return fail('NAS_API_TCP_TIMEOUT');
+   if(code==='ENETUNREACH'||code==='EHOSTUNREACH')return fail('NAS_API_ROUTE_UNAVAILABLE');
    return fail('NAS_API_ROUTED_TCP_FAILED');
   });
+  closeRoutedOvpnSession(key);
   api.enableKeepAlive();
   session={api,identity,elapsedMs:Date.now()-startedAt};
   routedOvpnSessions.set(key,session);
@@ -801,7 +822,8 @@ async function checkRoutedOvpnApi(central:PoolConnection,app:mysql.Connection,sc
    const traffic=await (queueRead?readPppoeAppliedQueues(api,monitorUsername):readPppoeLiveTraffic(api,monitorUsername,includeMonitorPing));
    return {apiPort:port,checkedAt:new Date().toISOString(),traffic,connection};
   }
-  const sample=liveRead?await readNasApiSample(api):await addRadiusServerPing(api,await readNasApiSample(api),row.ping_radius_server_address);
+  if(liveRead==='resources')return {metrics:await readNasResources(api),apiPort:port,connection,checkedAt:new Date().toISOString()};
+  const sample=liveRead===true?await readNasApiSample(api):await addRadiusServerPing(api,await readNasApiSample(api),row.ping_radius_server_address);
   await saveNasApiSample(app,nasId,port,{...sample,expectedRealm},connection.transport,gatewayId);
   return {apiPort:port,checkedAt:sample.receivedAt,metrics:sample,connection};
  }catch(error){
@@ -810,14 +832,14 @@ async function checkRoutedOvpnApi(central:PoolConnection,app:mysql.Connection,sc
  }
 }
 
-export async function checkNetworkNasApi(central:PoolConnection,app:mysql.Connection,nasId:number,scope:any,monitorUsername?:string,sessionAction?:NasSessionAction,liveRead=false,queueRead=false,includeMonitorPing=true,maintainRoutedSession=false){
+export async function checkNetworkNasApi(central:PoolConnection,app:mysql.Connection,nasId:number,scope:any,monitorUsername?:string,sessionAction?:NasSessionAction,liveRead:boolean|'resources'|'diagnose'=false,queueRead=false,includeMonitorPing=true,maintainRoutedSession=false){
  const key='nas-api:'+createHash('sha256').update([scope.tenant_id,scope.environment_id,scope.subscription_id,nasId].join(':')).digest('hex').slice(0,48);
- const [rows]:any=await central.query('SELECT GET_LOCK(?,?) acquired',[key,sessionAction?5:0]);
+ const [rows]:any=await central.query('SELECT GET_LOCK(?,?) acquired',[key,sessionAction||liveRead==='diagnose'?5:liveRead==='resources'?1:0]);
  if(!rows[0]?.acquired)fail('NAS_API_BUSY');
  try{return await checkNetworkNasApiLocked(central,app,nasId,scope,monitorUsername,sessionAction,liveRead,queueRead,includeMonitorPing,maintainRoutedSession);}
  finally{await central.query('SELECT RELEASE_LOCK(?)',[key]);}
 }
-async function checkNetworkNasApiLocked(central:PoolConnection,app:mysql.Connection,nasId:number,scope:any,monitorUsername?:string,sessionAction?:NasSessionAction,liveRead=false,queueRead=false,includeMonitorPing=true,maintainRoutedSession=false){
+async function checkNetworkNasApiLocked(central:PoolConnection,app:mysql.Connection,nasId:number,scope:any,monitorUsername?:string,sessionAction?:NasSessionAction,liveRead:boolean|'resources'|'diagnose'=false,queueRead=false,includeMonitorPing=true,maintainRoutedSession=false){
  const snapshot=await readNetworkOvpn(app);assertNasResourceScope(snapshot,scope,nasId);
  if(maintainRoutedSession&&snapshot.connectionMode==='direct')fail('NAS_CENTRAL_TUNNEL_MISMATCH');
  if(snapshot.connectionMode==='direct')return checkDirectNasApi(central,app,nasId,scope,monitorUsername,sessionAction,liveRead,queueRead,includeMonitorPing);
@@ -841,9 +863,18 @@ async function checkNetworkNasApiLocked(central:PoolConnection,app:mysql.Connect
  const routedPort=sharedRealm?port:(routedTarget?.port??0);
  if(routedPort&&(sharedRealm||!sessionAction)){
   if(routedPort!==port)fail('NAS_API_ROUTED_PORT_MISMATCH');
-  return checkRoutedOvpnApi(central,app,scope,nasId,tunnel,row,port,monitorUsername,liveRead,queueRead,includeMonitorPing,maintainRoutedSession,sessionAction,sharedRealm);
+  try{
+   return await checkRoutedOvpnApi(central,app,scope,nasId,tunnel,row,port,monitorUsername,liveRead,queueRead,includeMonitorPing,maintainRoutedSession,sessionAction,sharedRealm);
+  }catch(error){
+   const code=error instanceof Error?error.message:'';
+   if(!monitorUsername&&!sessionAction&&code!=='OVPN_GATEWAY_BUSY'&&(liveRead!=='resources'||c.apiLastCheck?.ok!==false)){
+    const check={receivedAt:new Date().toISOString(),ok:false,port,transport:'ovpn_routed',code:/^NAS_[A-Z_]+$/.test(code)?code:'NAS_API_READ_FAILED'};
+    await app.query("UPDATE nas_ovpn_connections SET configuration_snapshot=JSON_SET(configuration_snapshot,'$.apiLastCheck',CAST(? AS JSON)) WHERE nas_id=? AND central_tunnel_id=?",[JSON.stringify(check),nasId,tunnel.id]);
+   }
+   throw error;
+  }
  }
- if(maintainRoutedSession)fail('NAS_CENTRAL_TUNNEL_MISMATCH');
+ if(maintainRoutedSession||liveRead==='resources')fail('NAS_CENTRAL_TUNNEL_MISMATCH');
  const resourceName=nasLicenseName(await nasLicensePrefix(central,Number(scope.environment_id)),nasId),relayMarkers=nasRelayTags(Number(scope.environment_id),nasId,resourceName),marker=relayMarkers[0];
  let managedSourceNat:Awaited<ReturnType<typeof ensureNasApiSourceNat>>|undefined;
  let tcp:{sourceAddress:string;targetAddress:string;elapsedMs:number}|undefined,api:RouterApi|undefined,relayTargetPort=0,stage='gateway_api_connect',relaySourceAddress='',relayGatewayAddress='',relayOvpnInterface='';
@@ -950,7 +981,7 @@ async function checkNetworkNasApiLocked(central:PoolConnection,app:mysql.Connect
     if(sessionAction){stage='disconnect_nas_active_session';const removed=await removeActiveNasSessions(api,sessionAction);relayOperationSucceeded=true;return {...removed,relayPort,sourceAddress,targetAddress:gatewayReachability.targetAddress,elapsedMs:tcp.elapsedMs,gatewayId:Number(tunnel.ovpn_gateway_id)};}
     if(monitorUsername){stage='read_pppoe_live_traffic';const traffic=await (queueRead?readPppoeAppliedQueues(api,monitorUsername):readPppoeLiveTraffic(api,monitorUsername,includeMonitorPing));relayOperationSucceeded=true;return {traffic,relayPort,sourceAddress,targetAddress:gatewayReachability.targetAddress,elapsedMs:tcp.elapsedMs,gatewayId:Number(tunnel.ovpn_gateway_id)};}
     stage='read_nas_api_resources';
-    const timezoneSync=liveRead?undefined:await syncNasTimezone(api,String(row.network_timezone||'Asia/Damascus'));const sample:any=liveRead?await readNasApiSample(api):await addRadiusServerPing(api,await readNasApiSample(api),row.ping_radius_server_address);if(timezoneSync)sample.timezoneSync=timezoneSync;
+    const timezoneSync=liveRead?undefined:await syncNasTimezone(api,String(row.network_timezone||'Asia/Damascus'));const sample:any=liveRead===true?await readNasApiSample(api):await addRadiusServerPing(api,await readNasApiSample(api),row.ping_radius_server_address);if(timezoneSync)sample.timezoneSync=timezoneSync;
     relayOperationSucceeded=true;
     return {sample,relayPort,sourceAddress,targetAddress:gatewayReachability.targetAddress,elapsedMs:tcp.elapsedMs,gatewayId:Number(tunnel.ovpn_gateway_id)};
    }catch(error){
@@ -1094,7 +1125,7 @@ async function directNasScript(app:mysql.Connection,nasId:number,scope:any){
  // One lexical scope is required when pasted into the RouterOS terminal.
  return '{\r\n'+lines.join('\r\n')+'\r\n}\r\n';
 }
-async function checkDirectNasApi(central:any,app:mysql.Connection,nasId:number,scope:any,monitorUsername?:string,sessionAction?:NasSessionAction,liveRead=false,queueRead=false,includeMonitorPing=true){
+async function checkDirectNasApi(central:any,app:mysql.Connection,nasId:number,scope:any,monitorUsername?:string,sessionAction?:NasSessionAction,liveRead:boolean|'resources'|'diagnose'=false,queueRead=false,includeMonitorPing=true){
  const row=await directNasRow(app,nasId),port=Number(row.port);
  assertNasResourceScope(typeof row.configuration_snapshot==='string'?JSON.parse(row.configuration_snapshot):row.configuration_snapshot,scope,nasId);
  await reserveDirectNasEndpoint(central,scope,nasId,row.management_address,port);
@@ -1105,13 +1136,14 @@ async function checkDirectNasApi(central:any,app:mysql.Connection,nasId:number,s
   api=await RouterApi.connect({host:row.management_address,port,username:row.username,password:decryptProvisioningSecret(row.password_encrypted),secure:false});
   if(sessionAction)return {...await removeActiveNasSessions(api,sessionAction),transport:'direct' as const};
   if(monitorUsername)return {traffic:await (queueRead?readPppoeAppliedQueues(api,monitorUsername):readPppoeLiveTraffic(api,monitorUsername,includeMonitorPing)),sourceAddress:tcp.sourceAddress,targetAddress:tcp.targetAddress,elapsedMs:tcp.elapsedMs};
+  if(liveRead==='resources')return {metrics:await readNasResources(api),apiPort:port,connection:{...tcp,transport:'direct' as const,login:'ok' as const},checkedAt:new Date().toISOString()};
   const timezoneSync=liveRead?undefined:await syncNasTimezone(api,String(row.timezone||'Asia/Damascus'));
-  const sample:any=liveRead?await readNasApiSample(api):await addRadiusServerPing(api,await readNasApiSample(api),row.radius_server_address);if(timezoneSync)sample.timezoneSync=timezoneSync;
+  const sample:any=liveRead===true?await readNasApiSample(api):await addRadiusServerPing(api,await readNasApiSample(api),row.radius_server_address);if(timezoneSync)sample.timezoneSync=timezoneSync;
   await saveNasApiSample(app,nasId,port,sample,'direct');
   await app.query("UPDATE lord_nas SET activity_status='recent',last_seen_at=NOW(6) WHERE id=?",[nasId]);
   return {apiPort:port,checkedAt:sample.receivedAt,metrics:sample,timezoneSync,connection:{...tcp,transport:'direct' as const,login:'ok' as const}};
  }catch(error){
-  if(!monitorUsername&&!sessionAction){
+  if(!monitorUsername&&!sessionAction&&liveRead!=='resources'){
    const config=typeof row.configuration_snapshot==='string'?JSON.parse(row.configuration_snapshot):row.configuration_snapshot;
    config.apiLastCheck={receivedAt:new Date().toISOString(),ok:false,port,transport:'direct',code:error instanceof Error?error.message:'NAS_API_TCP_FAILED'};
    await app.query("UPDATE nas_direct_connections SET configuration_snapshot=JSON_SET(configuration_snapshot,'$.apiLastCheck',CAST(? AS JSON)),synced_at=NOW(6) WHERE nas_id=?",[JSON.stringify(config.apiLastCheck),nasId]);

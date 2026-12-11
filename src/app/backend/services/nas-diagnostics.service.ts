@@ -27,12 +27,15 @@ export function buildNasDiagnostics(row:any,config:any,snapshot:any,direct:boole
  let radiusSignal:NasDiagnosticSignal;
  if(!enabled)radiusSignal=signal('disabled','nas_disabled',evidence?.receivedAt,config.radiusLastResponseAt,360000);
  else if(String(row.radius_ready)!=='true')radiusSignal=signal('unknown','radius_not_configured',null,config.radiusLastResponseAt,360000);
+ else if(sample?.radiusClients?.status==='not_configured')radiusSignal=signal('warning','radius_lord_missing',sample.receivedAt,config.radiusLastResponseAt,360000);
+ else if(sample?.radiusClients?.clients?.length&&!own.length)radiusSignal=signal('warning','radius_endpoint_mismatch',sample.receivedAt,config.radiusLastResponseAt,360000);
  else if(!own.length)radiusSignal=signal('unknown','radius_no_observation',sample?.receivedAt,config.radiusLastResponseAt,360000);
  else if(own.every((client:any)=>client.disabled))radiusSignal=signal('warning','radius_clients_disabled',sample?.receivedAt,config.radiusLastResponseAt,180000);
+ else if(['missing','mismatch'].includes(sample?.radiusClients?.realmCheck?.status))radiusSignal=signal('warning','radius_realm_mismatch',sample.receivedAt,config.radiusLastResponseAt,360000);
  else if(own.some((client:any)=>!client.disabled&&client.status!=='ok'))radiusSignal=signal('unknown','radius_monitor_unavailable',sample?.receivedAt,config.radiusLastResponseAt,180000);
  else if(evidence)radiusSignal=signal(evidence.state==='responding'?'ok':evidence.state==='timeout'?'warning':'failed',evidence.state==='responding'?'radius_response':evidence.state==='timeout'?'radius_timeout':'radius_bad_reply',evidence.receivedAt,config.radiusLastResponseAt,360000);
  else radiusSignal=signal('unknown','radius_no_recent_response',sample?.receivedAt,config.radiusLastResponseAt,360000);
- const readings=signal(!enabled?'disabled':sample?.receivedAt?'ok':'unknown',!enabled?'nas_disabled':sample?.receivedAt?'reading_available':'reading_missing',sample?.receivedAt,sample?.receivedAt,360000);
+ const readings=signal(!enabled?'disabled':apiSignal.state==='ok'&&linkSignal.state!=='failed'&&sample?.receivedAt?'ok':'unknown',!enabled?'nas_disabled':sample?.receivedAt?'reading_available':'reading_missing',sample?.receivedAt,sample?.receivedAt,360000);
  return {generatedAt:new Date(now).toISOString(),scope,link:linkSignal,api:apiSignal,radius:radiusSignal,readings};
 }
 

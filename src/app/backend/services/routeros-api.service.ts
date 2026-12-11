@@ -13,10 +13,10 @@ export class RouterApi {
  static async connect(config:ApiConnection) {
   const api=new RouterApi();
   await new Promise<void>((resolve,reject)=>{
-   const timer=setTimeout(()=>{api.socket?.destroy();reject(new Error('تعذر الاتصال بالخادم خلال المهلة المحددة.'));},10000);
+   const timer=setTimeout(()=>{api.socket?.destroy();reject(Object.assign(new Error('تعذر الاتصال بالخادم خلال المهلة المحددة.'),{code:'ETIMEDOUT'}));},10000);
    const ready=()=>{clearTimeout(timer);resolve();};
    api.socket=config.secure ? tls.connect({host:config.host,port:config.port,servername:net.isIP(config.host)?undefined:config.host,rejectUnauthorized:true},ready) : net.createConnection({host:config.host,port:config.port},ready);
-   api.socket.once('error',()=>{clearTimeout(timer);reject(new Error('تعذر اتصال API. تحقق من العنوان والمنفذ وشهادة TLS.'));});
+   api.socket.once('error',(error:NodeJS.ErrnoException)=>{clearTimeout(timer);reject(Object.assign(new Error('تعذر اتصال API. تحقق من العنوان والمنفذ وشهادة TLS.'),{code:error.code}));});
    api.socket.on('data',(data:Buffer)=>api.receive(data));
    api.socket.on('error',()=>api.fail(new Error('انقطع اتصال API.')));
    api.socket.on('close',()=>{api.closed=true;api.fail(new Error('أغلق الخادم اتصال API.'));});
